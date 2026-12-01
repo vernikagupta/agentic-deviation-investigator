@@ -258,6 +258,10 @@ the same files. What is never pushed are the **files listed in it** (`.env`, `.v
   ones.
 - **Example:** a test needs `pyarrow`. It is installed on the laptop but not listed in `requirements.txt`.
   Laptop: green. CI: red, `ModuleNotFoundError`. CI caught the missing dependency.
+- **Key phrase: "test only what the repo declares."** The main reason is the laptop's hidden extras; "no
+  leftovers from earlier runs" is true but the smaller reason.
+- **Interview answer (one sentence):** "CI runs on a fresh machine so the code is tested using only what the
+  repo declares, not hidden things on my laptop, and every run starts the same, so results are reliable."
 
 ### What is in our workflow file (`.github/workflows/ci.yaml`)?
 | Part | Ours |
@@ -554,3 +558,12 @@ after the merge.
   show in `git status`.
 - Later (phase 6, CD): GitHub Actions runs `apply` after a merge, nobody applies from a laptop. Same rule:
   apply only what is on `main`.
+
+**Why from `main` and not a branch? Key phrase: "`main` must always match what's really in AWS."**
+- `main` holds the approved code (passed CI, merged through a PR).
+- Apply from a branch that is later changed, deleted or never merged → AWS has resources the code on `main`
+  does not describe. That mismatch between code and real resources is called **drift**.
+- Then whoever reads `main` (a new team member, or me in a month) gets the wrong picture, and their next
+  `plan` may even try to delete what was created.
+- **Interview answer:** "We apply from `main` so the approved code always matches what's really in AWS;
+  applying from a branch causes drift between `main` and AWS."
