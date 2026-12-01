@@ -202,3 +202,43 @@ step comes out of the answers.
 
 **How to use it:** put the 7 questions in the top markdown cell of each table notebook and work through
 them in order.
+
+---
+
+## Git
+
+### What is the difference between `git fetch`, `git pull` and `git fetch --prune`?
+- **`git fetch`**: asks GitHub what changed (new commits, new or deleted branches) and downloads that info.
+  It does **not** change your files or your current branch; it only updates your laptop's view of GitHub.
+- **`git pull`**: `git fetch` + merge the changes into your current branch. Your files change.
+- **`git fetch --prune`**: fetch, and also remove references to branches that no longer exist on GitHub.
+  Plain `git fetch` keeps those old references, so `git branch -a` keeps showing deleted branches.
+
+Example output of `git fetch --prune`:
+```
+ - [deleted]         (none)     -> origin/ci/pytest-workflow
+```
+`[deleted]` = reference removed from the laptop; `(none)` = branch no longer on GitHub.
+
+### Why do I have to delete a branch twice (on GitHub and with `git branch -d`)?
+There are three things with almost the same name. Each delete removes only one:
+
+| Name | What it is | Removed by |
+|---|---|---|
+| `ci/pytest-workflow` on GitHub | the remote branch | "Delete branch" button on the merged PR |
+| `ci/pytest-workflow` on the laptop | your local branch (made with `git checkout -b`) | `git branch -d ci/pytest-workflow` |
+| `origin/ci/pytest-workflow` | the laptop's note that the branch exists on GitHub (remote-tracking reference) | `git fetch --prune` |
+
+- `git branch -d` refuses to delete a branch that is not merged, so you cannot lose work by accident.
+- `git branch -D` (capital D) forces the delete. Avoid unless sure.
+
+**Cleanup after every merged PR:**
+1. Click "Delete branch" on the merged PR (GitHub copy).
+2. `git checkout main` and `git pull` (get the merge onto the laptop).
+3. `git branch -d <branch>` (local copy).
+4. `git fetch --prune` (old reference).
+
+**Pre-merge checklist (before clicking Merge):**
+1. "Files changed" tab: only the files you meant to change.
+2. CI check is green; open the log and check the number of tests passed.
+3. No secrets or large data files in the diff.
