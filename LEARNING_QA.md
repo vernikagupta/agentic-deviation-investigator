@@ -510,3 +510,47 @@ Depends on the triggers in `ci.yaml` (`push` to `main`, `pull_request` to `main`
   show in `git status`.
 - Later (phase 6, CD): GitHub Actions runs `apply` after a merge, nobody applies from a laptop. Same rule:
   apply only what is on `main`.
+
+---
+
+## Data walkthrough: what to remember
+
+### Do I need to remember every detail of each table?
+No: exact counts, dates and percentages are in `DATA_FINDINGS.md`. What matters: the main problems, what
+you do about each one, and your own decisions. **9 points, 3 per table:**
+
+| Table | Must know |
+|---|---|
+| **Assembly summary** | one row per filter assembly (Pre-IT + PUPSIT results), **no batch ID** (match to batches by time) · two formats (Oct 2025) and cart names written 4 ways, which hide duplicates (~1%, resent next day) · junk rows (0 attempts, 12 min) → **quarantine with a reason**, not delete |
+| **Test signals** | stored on change; **flow at step 1300 = the test result** (last flow at or before 1300), test pressure 2500 mbar · two tag formats → one cart ID via `equipment_master.csv` · Questionable readings kept and flagged (D-011) |
+| **MES batches** | each batch **sent twice** (IN_PROGRESS, then final) → keep the latest · **cancelled batches = filter failures, still matched** (D-012) · no overlaps; changeover ~7 h → an assembly in a gap belongs to the **next** batch |
+
+**Corrections from my say-back (things I said wrong):**
+- "For a pharma client" → it is an **independent project on a fictional fill line with synthetic data**.
+- "Cards" → **carts**.
+- "Zero flow = test not completed" → zero happens when there is **no pressure** (idle, release, cleanup); a real
+  reading. Never zero during the test (steps 500-1300). Aborts show step **9999**.
+- "Delete junk rows" → **quarantine with a reason**.
+- Problem statement must include: **a human approves (QA signs, not the system)** and **similar past cases**.
+
+### What about the cancelled batches: how long, and why 0 units?
+| | Completed | Cancelled (13) |
+|---|---|---|
+| Duration | 19 h to 1 d 18 h, median ~1 d 6 h | 7 min to ~15 h, median ~14 h |
+| Tubs / good / rejects | ~2,400 tubs, ~381,000 good | all 0 |
+
+- Filling starts only **after** the filter passed its tests. In these batches the filter failed, then the
+  **replacement assembly also failed** (comment: "filter integrity failure on replacement assembly").
+- So the batch stopped **during filter preparation**, before any syringe was filled → short, 0 units.
+- Clustered: 6 in January 2026, 7 between 30 March and 3 April 2026, several lines → points to a common cause.
+- A cancelled batch still has a start and end time → a window → its failed assemblies can be matched (D-012).
+
+### Why must failed (cancelled) batches be matched to their assemblies?
+- They are the **end result** of the problems the project is about (filter failed, replacement failed,
+  batch lost): the deviations the agent investigates.
+- The match links the failed assembly to **its batch**, which gives the investigation its context: line,
+  crew, time; later filter lot, autoclave cycle, recent maintenance on the cart. Without the match, a failure
+  is a flow value with nothing around it.
+- For early warning they are also the **check**: did the system warn **before** these failures, and how many
+  days before?
+- **Must-have:** if matching drops cancelled batches, the project loses exactly the cases it exists for.
