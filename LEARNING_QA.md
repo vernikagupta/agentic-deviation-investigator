@@ -1,10 +1,316 @@
 # Learning Q&A
 
-Learning notes from building this project. Newest at the bottom.
+Learning notes from building this project. Organised by topic; in each section the basic questions come first, details after. New notes go into their section, not at the bottom.
+
+## Contents
+- [1. Domain](#1-domain)
+- [2. Data](#2-data)
+- [3. Git](#3-git)
+- [4. GitHub CI and branch protection](#4-github-ci-and-branch-protection)
+- [5. AWS](#5-aws)
+- [6. Terraform](#6-terraform)
 
 ---
 
-## AWS
+## 1. Domain
+
+### What exactly is a cart, and why two carts?
+**The cart is the test machine. The filter is the thing being tested.**
+
+**What a cart is:** a stainless-steel trolley with an automated integrity tester:
+- gas connection (compressed air or nitrogen),
+- pressure regulator and valves (pressurize the filter to 2500 mbar),
+- pressure sensor (and flow measurement),
+- **Correction (from web search):** automated testers usually do not measure flow on the outlet side. They
+  pressurize the inlet side, close it off, measure how fast the inlet pressure drops (pressure decay), and
+  calculate the diffusion flow from that. Reason: nothing touches the sterile outlet side. A leak in the
+  cart makes the inlet pressure drop faster, so it is counted as filter flow. Temperature changes also
+  affect the result. Our synthetic data simplifies this (reports a flow value; pressure falls faster on a
+  leak).
+- For photos, search "filter integrity test trolley" or "PUPSIT trolley" (supplier pages; keep supplier
+  names out of the repo).
+
+### Do we use both carts for every batch?
+Yes, every batch uses both carts on its line.
+- **Cart 1 (formulation):** filters the solution during transfer from the preparation vessel; removes most
+  bacteria early.
+- **Cart 2 (final fill):** final sterilizing filter right before the filler; guarantees sterility.
+- Two filters in series is common practice: if one has a problem, the other still protects the product.
+
+**In the data**
+- Each cart has its own assembly, Pre-IT, PUPSIT and post-use test → 2 summary rows per normal batch.
+- Carts never move between lines (line A: A1, A2; line B: B1, B2; line C: C1, C2).
+- Both assemblies of a batch share the same autoclave cycle and often the same filter lot.
+
+**Why it helps investigations**
+- The two carts of one batch share lot, autoclave cycle, crew and room. Only the cart differs.
+- One cart rises, the other stays normal on the same batches → probably the cart (seal, sensor).
+- Both rise together → look at what they share: lot, autoclave cycle, crew.
+
+### Is the flow value at StepIndex 1300 the right value?
+Yes. The flow at **StepIndex 1300** is the valid result of a test attempt.
+
+**Why 1300**
+- 1300 = "test complete". The cart has finished measuring; the value stored here is the final result.
+- Before 1300 the value is still changing:
+  - 200-400: pressurizing, flow high and falling.
+  - 500-600: stabilization and checks.
+  - 1200: measuring, flow still settling (incomplete wetting shows it starting high and falling here).
+- After 1300: 1400 releases pressure, 1500 cleans up. Flow values there mean nothing.
+- 9999 = aborted. No valid result; the cart reports 0.
+- SOP-FIT-001: "The final diffusion flow is valid at StepIndex 1300."
+
+**Check it yourself:** for the last attempt of a test, the flow at 1300 should match the summary value
+(`PreIT_Flow` / `PUPSIT_Flow`) approximately (a few hundredths difference from signal noise). If it matches,
+the right rows were found.
+
+### The assembly summary window is 5-6 h, but a batch takes ~1.5 days. What does the window represent?
+- **One filter assembly's preparation:** from build start to PUPSIT end (build, wet, Pre-IT, autoclave,
+  re-wet, PUPSIT).
+- **Not included:** filling (18-28 h), post-use test (separate file `post_use_tests.csv`, arrives later),
+  changeover.
+
+```
+Batch (about 1.5 days including changeover)
+|-- Cart 1 assembly: build ... PUPSIT      (5-6.5 h)   <- one summary row
+|-- Cart 2 assembly: build ... PUPSIT      (5-6.5 h)   <- one summary row, overlaps cart 1
+|-------------------- Filling (18-28 h) --------------------|
+                                                     Post-use test (both carts)
+                                                     Changeover (5-10 h)
+```
+
+- Normal batch = 2 summary rows (one per cart), overlapping, near the start of the batch.
+- Failed assembly = 3+ rows (the replacement gets its own row with a later window).
+- Batch start/end come from MES. Matching = relating the short assembly window to the long MES window.
+
+---
+
+## 2. Data
+
+### How do I know what to check next when exploring a new table?
+Don't memorise steps like "split the tag". Ask the same 7 questions of every table, in order. The next
+step comes out of the answers.
+
+1. **What is one row?** Look at `head()`. What makes a row unique (the key)?
+   Signals: timestamp + tag.
+2. **Does each column hold one fact, or several packed together?** If a column hides two facts, you
+   cannot filter or group by either one until you split it.
+3. **What are the distinct values in each text column?** `value_counts()`, `nunique()`. Shows messy
+   variants (e.g. cart name written 4 ways).
+4. **What are the ranges of each number column, per group?** `describe()` grouped by category. Shows
+   units, outliers, impossible values.
+5. **Time:** first and last date, gaps, where the format changes, late rows, duplicates on the key.
+6. **What does the project need from this table?** Work backwards. E.g. later we want "the flow result for
+   each test on each cart". Which columns does that need?
+7. **Compare with `data/README.md`.** Did I find everything it lists? Anything it does not list?
+
+**Example: how "split the tag" comes out of these questions**
+- Q3: `value_counts()` on `tag` shows 36 values like `FITC_A1.DiffFlow`, `FITC_A1.Pressure`.
+- Q2: each tag holds two facts: which cart (`FITC_A1`) and which signal (`DiffFlow`).
+- Q6: we need results per cart and per signal. Packed into one column, you cannot filter "all flow
+  readings for cart A1".
+- So split it. Same reasoning as `FIT_Cycle_Window` in table 1 (start and end in one string).
+
+**How to use it:** put the 7 questions in the top markdown cell of each table notebook and work through
+them in order.
+
+### What time zone are the historian timestamps in?
+| File | Time column | Time zone | How to tell |
+|---|---|---|---|
+| `assembly_summary.csv` before 1 Oct 2025 | `FIT_Cycle_Window` ("start - end") | Not stated | No marker (deliberate ambiguity) |
+| `assembly_summary.csv` from 1 Oct 2025 | `Cycle_Start_UTC`, `Cycle_End_UTC` | UTC | Column name, value ends in `Z` |
+| `post_use_tests.csv` | `Test_End_UTC` | UTC | Column name, `Z` |
+| `test_signals.csv` | `timestamp` | UTC | Ends in `Z` |
+| `cart_alarms.csv` | `alarm_time` | UTC | Ends in `Z` |
+
+- **`Z`** at the end of an ISO 8601 time means UTC (zero offset).
+- **No marker: never guess.**
+  1. Ask the system owner (automation team for the historian) and record the answer in the data docs.
+  2. Prove it with data: find the same test in a UTC source (`test_signals.csv` for that cart). If the signal
+     times fall inside the summary window as written, it is UTC. A fixed shift (e.g. 5:30 h) means local time.
+- Other systems differ: CMMS is local time (IST, UTC+5:30); ERP and QC give local dates only.
+
+### What does `Z` mean in a timestamp?
+- `Z` at the end = UTC ("Zulu"). `2025-03-04T21:41:10Z` = 21:41:10 UTC.
+- Same moment with offsets: `...T21:41:10+00:00` (UTC) or `2025-03-05T03:11:10+05:30` (IST).
+- No `Z` and no offset (e.g. `2025-03-04 21:41:10`) = time zone unknown.
+- **Pipeline rule:** in silver, convert every timestamp to UTC and store it time-zone-aware. A timestamp
+  without a time zone never gets past silver.
+
+### Do I need to remember every detail of each table?
+No: exact counts, dates and percentages are in `DATA_FINDINGS.md`. What matters: the main problems, what
+you do about each one, and your own decisions. **9 points, 3 per table:**
+
+| Table | Must know |
+|---|---|
+| **Assembly summary** | one row per filter assembly (Pre-IT + PUPSIT results), **no batch ID** (match to batches by time) · two formats (Oct 2025) and cart names written 4 ways, which hide duplicates (~1%, resent next day) · junk rows (0 attempts, 12 min) → **quarantine with a reason**, not delete |
+| **Test signals** | stored on change; **flow at step 1300 = the test result** (last flow at or before 1300), test pressure 2500 mbar · two tag formats → one cart ID via `equipment_master.csv` · Questionable readings kept and flagged (D-011) |
+| **MES batches** | each batch **sent twice** (IN_PROGRESS, then final) → keep the latest · **cancelled batches = filter failures, still matched** (D-012) · no overlaps; changeover ~7 h → an assembly in a gap belongs to the **next** batch |
+
+**Corrections from my say-back (things I said wrong):**
+- "For a pharma client" → it is an **independent project on a fictional fill line with synthetic data**.
+- "Cards" → **carts**.
+- "Zero flow = test not completed" → zero happens when there is **no pressure** (idle, release, cleanup); a real
+  reading. Never zero during the test (steps 500-1300). Aborts show step **9999**.
+- "Delete junk rows" → **quarantine with a reason**.
+- Problem statement must include: **a human approves (QA signs, not the system)** and **similar past cases**.
+
+### What about the cancelled batches: how long, and why 0 units?
+| | Completed | Cancelled (13) |
+|---|---|---|
+| Duration | 19 h to 1 d 18 h, median ~1 d 6 h | 7 min to ~15 h, median ~14 h |
+| Tubs / good / rejects | ~2,400 tubs, ~381,000 good | all 0 |
+
+- Filling starts only **after** the filter passed its tests. In these batches the filter failed, then the
+  **replacement assembly also failed** (comment: "filter integrity failure on replacement assembly").
+- So the batch stopped **during filter preparation**, before any syringe was filled → short, 0 units.
+- Clustered: 6 in January 2026, 7 between 30 March and 3 April 2026, several lines → points to a common cause.
+- A cancelled batch still has a start and end time → a window → its failed assemblies can be matched (D-012).
+
+### Why must failed (cancelled) batches be matched to their assemblies?
+- They are the **end result** of the problems the project is about (filter failed, replacement failed,
+  batch lost): the deviations the agent investigates.
+- The match links the failed assembly to **its batch**, which gives the investigation its context: line,
+  crew, time; later filter lot, autoclave cycle, recent maintenance on the cart. Without the match, a failure
+  is a flow value with nothing around it.
+- For early warning they are also the **check**: did the system warn **before** these failures, and how many
+  days before?
+- **Must-have:** if matching drops cancelled batches, the project loses exactly the cases it exists for.
+
+---
+
+## 3. Git
+
+### What is the difference between `git fetch`, `git pull` and `git fetch --prune`?
+- **`git fetch`**: asks GitHub what changed (new commits, new or deleted branches) and downloads that info.
+  It does **not** change your files or your current branch; it only updates your laptop's view of GitHub.
+- **`git pull`**: `git fetch` + merge the changes into your current branch. Your files change.
+- **`git fetch --prune`**: fetch, and also remove references to branches that no longer exist on GitHub.
+  Plain `git fetch` keeps those old references, so `git branch -a` keeps showing deleted branches.
+
+Example output of `git fetch --prune`:
+```
+ - [deleted]         (none)     -> origin/ci/pytest-workflow
+```
+`[deleted]` = reference removed from the laptop; `(none)` = branch no longer on GitHub.
+
+### Why do I have to delete a branch twice (on GitHub and with `git branch -d`)?
+There are three things with almost the same name. Each delete removes only one:
+
+| Name | What it is | Removed by |
+|---|---|---|
+| `ci/pytest-workflow` on GitHub | the remote branch | "Delete branch" button on the merged PR |
+| `ci/pytest-workflow` on the laptop | your local branch (made with `git checkout -b`) | `git branch -d ci/pytest-workflow` |
+| `origin/ci/pytest-workflow` | the laptop's note that the branch exists on GitHub (remote-tracking reference) | `git fetch --prune` |
+
+- `git branch -d` refuses to delete a branch that is not merged, so you cannot lose work by accident.
+- `git branch -D` (capital D) forces the delete. Avoid unless sure.
+
+**Cleanup after every merged PR:**
+1. Click "Delete branch" on the merged PR (GitHub copy).
+2. `git checkout main` and `git pull` (get the merge onto the laptop).
+3. `git branch -d <branch>` (local copy).
+4. `git fetch --prune` (old reference).
+
+**Pre-merge checklist (before clicking Merge):**
+1. "Files changed" tab: only the files you meant to change.
+2. CI check is green; open the log and check the number of tests passed.
+3. No secrets or large data files in the diff.
+
+### How do I delete a branch locally and on GitHub? Does the order matter?
+- **Order does not matter.** Local and remote are separate copies; delete either first.
+- **You cannot delete the branch you are on** (marked `*` in `git branch`). Switch first.
+- **Local:**
+  ```
+  git checkout main
+  git pull                                # brings the merge into local main
+  git branch -d infra/s3-landing-bucket
+  ```
+- **Remote:** the "Delete branch" button on the merged PR, or `git push origin --delete <branch>`.
+- **Leftover reference:** `git fetch --prune`.
+
+| | What it does | When |
+|---|---|---|
+| `git branch -d` | deletes **only if merged**; otherwise refuses ("not fully merged") | always use this |
+| `git branch -D` | deletes **even if not merged**; unmerged work is lost | only when you really want to throw the work away |
+
+If `-d` refuses for a branch that **is** merged on GitHub, you usually forgot `git pull` on `main` (local
+`main` does not know about the merge yet). Pull; do not switch to `-D`.
+
+### Is `.gitignore` pushed to GitHub?
+Yes. `.gitignore` itself is always committed: it is the shared rule list, so every clone and CI ignore
+the same files. What is never pushed are the **files listed in it** (`.env`, `.venv/`, `data/raw/`,
+`*.tfstate`, ...). New Terraform ignore rules go in the same PR as the Terraform code.
+
+---
+
+## 4. GitHub CI and branch protection
+
+### What is CI, and why does it run on a fresh machine?
+- **CI (continuous integration):** GitHub runs the tests automatically on every pull request and every push
+  to `main`, and marks the PR green (passed) or red (failed).
+- **The machine (runner):** a virtual machine in GitHub's cloud, created new for each run from a standard
+  image (`runs-on: ubuntu-latest`), and deleted afterwards. It has basic tools but none of the project's
+  packages. Free for public repos.
+- **Why fresh:** the laptop has things the repo does not record (packages installed by hand, a Python
+  version, files not in git like `data/raw/`). A fresh machine installs only what the repo declares, so a
+  pass means the code works **from the repo alone**. Every run starts the same, so old runs cannot affect new
+  ones.
+- **Example:** a test needs `pyarrow`. It is installed on the laptop but not listed in `requirements.txt`.
+  Laptop: green. CI: red, `ModuleNotFoundError`. CI caught the missing dependency.
+
+### What is in our workflow file (`.github/workflows/ci.yaml`)?
+| Part | Ours |
+|---|---|
+| `name` | `Python CI` |
+| `on` | pull requests to `main` and pushes to `main` |
+| `jobs` | one job, `test` (the name shown on the PR and used by branch protection) |
+| `runs-on` | `ubuntu-latest` |
+| `steps` | checkout code → set up Python 3.14 (same as laptop) → `pip install -r requirements.txt` → `pytest -v` |
+
+- `uses:` = a ready-made action (e.g. `actions/checkout@v4`); `run:` = a shell command.
+- `cache: 'pip'`: saves pip's **downloaded** package files between runs, keyed on the content of
+  `requirements.txt`. Install still runs, but skips downloads. A change in `requirements.txt` builds a new cache.
+- `run: |`: several commands, one per line, in the same shell. The step stops at the first failing command.
+- YAML: indentation with spaces, never tabs.
+- **Choices made in review:** no Ruff lint yet (existing code is not formatted, linting comes later); no
+  `if [ -f requirements.txt ]` (a missing file must fail loudly, not be skipped); install only from
+  `requirements.txt` (no unpinned extra packages); Python version = laptop version.
+- First run: 15 tests passed in about 40 s; whole job about 1 min.
+
+### When does CI run: on push, or when I open a PR?
+Depends on the triggers in `ci.yaml` (`push` to `main`, `pull_request` to `main`):
+
+| What you do | CI runs? | Why |
+|---|---|---|
+| `git push` of a feature branch | no | `push` only triggers for `main` |
+| open a PR to `main` | **yes** | `pull_request` trigger |
+| push more commits while the PR is open | **yes, again** | the PR is updated |
+| merge the PR | **yes, once more** | the merge is a new commit on `main` (a push to `main`) |
+| doc push straight to `main` | yes | push to `main` |
+
+- The run after the merge checks the **combined** result on `main`.
+- **Could run on every branch push** (remove the `branches` filter under `push`, or use patterns like
+  `"infra/**"`). Trade-off: feedback before the PR, but every push to an open PR then runs CI **twice**
+  (push + pull_request). Kept as is; for early feedback open a **draft PR** instead.
+
+### What is branch protection, and what did we set? (decision D-013)
+- **Branch protection:** rules GitHub enforces on one branch (`main`). CI alone only **reports** a red
+  check; branch protection makes it **binding** (cannot merge when red). Together: "CI blocks merges on failure".
+- Set as a **ruleset** `protect-main` (Settings → Rules → Rulesets), enforcement **Active** (Disabled =
+  saved but does nothing), target: default branch. The ruleset name is only a label.
+- **Rules on:** restrict deletions; block force pushes; require a pull request (0 approvals, because you
+  cannot approve your own PR); require status check `test`.
+- **Off:** "Require branches to be up to date" (extra friction when working alone); "Restrict updates".
+- **Restrict updates** = nobody can change `main` at all (push or merge) unless on the bypass list. Every
+  merge would need a bypass, and a bypass also skips CI, so CI would protect nothing. It is for frozen branches.
+- **Bypass list:** Repository admin, "always", so docs can be pushed straight to `main`. GitHub shows
+  "Bypassed rule violations" on such a push. GitHub cannot tell a doc push from a code push: **never use
+  bypass for code merges.**
+
+---
+
+## 5. AWS
 
 ### What is IAM Identity Center, and what was its purpose for us?
 **What it is:** the AWS service for managing who can sign in to AWS and what they can do, in one place.
@@ -98,226 +404,16 @@ Check when setting up Terraform; there is a standard workaround.
 **Least privilege:** give each identity only the permissions its job needs, nothing more. A bug or a leaked
 credential can then only do limited damage.
 
----
-
-## Data
-
-### What time zone are the historian timestamps in?
-| File | Time column | Time zone | How to tell |
-|---|---|---|---|
-| `assembly_summary.csv` before 1 Oct 2025 | `FIT_Cycle_Window` ("start - end") | Not stated | No marker (deliberate ambiguity) |
-| `assembly_summary.csv` from 1 Oct 2025 | `Cycle_Start_UTC`, `Cycle_End_UTC` | UTC | Column name, value ends in `Z` |
-| `post_use_tests.csv` | `Test_End_UTC` | UTC | Column name, `Z` |
-| `test_signals.csv` | `timestamp` | UTC | Ends in `Z` |
-| `cart_alarms.csv` | `alarm_time` | UTC | Ends in `Z` |
-
-- **`Z`** at the end of an ISO 8601 time means UTC (zero offset).
-- **No marker: never guess.**
-  1. Ask the system owner (automation team for the historian) and record the answer in the data docs.
-  2. Prove it with data: find the same test in a UTC source (`test_signals.csv` for that cart). If the signal
-     times fall inside the summary window as written, it is UTC. A fixed shift (e.g. 5:30 h) means local time.
-- Other systems differ: CMMS is local time (IST, UTC+5:30); ERP and QC give local dates only.
-
-### What does `Z` mean in a timestamp?
-- `Z` at the end = UTC ("Zulu"). `2025-03-04T21:41:10Z` = 21:41:10 UTC.
-- Same moment with offsets: `...T21:41:10+00:00` (UTC) or `2025-03-05T03:11:10+05:30` (IST).
-- No `Z` and no offset (e.g. `2025-03-04 21:41:10`) = time zone unknown.
-- **Pipeline rule:** in silver, convert every timestamp to UTC and store it time-zone-aware. A timestamp
-  without a time zone never gets past silver.
-
-### The assembly summary window is 5-6 h, but a batch takes ~1.5 days. What does the window represent?
-- **One filter assembly's preparation:** from build start to PUPSIT end (build, wet, Pre-IT, autoclave,
-  re-wet, PUPSIT).
-- **Not included:** filling (18-28 h), post-use test (separate file `post_use_tests.csv`, arrives later),
-  changeover.
-
-```
-Batch (about 1.5 days including changeover)
-|-- Cart 1 assembly: build ... PUPSIT      (5-6.5 h)   <- one summary row
-|-- Cart 2 assembly: build ... PUPSIT      (5-6.5 h)   <- one summary row, overlaps cart 1
-|-------------------- Filling (18-28 h) --------------------|
-                                                     Post-use test (both carts)
-                                                     Changeover (5-10 h)
-```
-
-- Normal batch = 2 summary rows (one per cart), overlapping, near the start of the batch.
-- Failed assembly = 3+ rows (the replacement gets its own row with a later window).
-- Batch start/end come from MES. Matching = relating the short assembly window to the long MES window.
-
-### Do we use both carts for every batch?
-Yes, every batch uses both carts on its line.
-- **Cart 1 (formulation):** filters the solution during transfer from the preparation vessel; removes most
-  bacteria early.
-- **Cart 2 (final fill):** final sterilizing filter right before the filler; guarantees sterility.
-- Two filters in series is common practice: if one has a problem, the other still protects the product.
-
-**In the data**
-- Each cart has its own assembly, Pre-IT, PUPSIT and post-use test → 2 summary rows per normal batch.
-- Carts never move between lines (line A: A1, A2; line B: B1, B2; line C: C1, C2).
-- Both assemblies of a batch share the same autoclave cycle and often the same filter lot.
-
-**Why it helps investigations**
-- The two carts of one batch share lot, autoclave cycle, crew and room. Only the cart differs.
-- One cart rises, the other stays normal on the same batches → probably the cart (seal, sensor).
-- Both rise together → look at what they share: lot, autoclave cycle, crew.
-
-### What exactly is a cart, and why two carts?
-**The cart is the test machine. The filter is the thing being tested.**
-
-**What a cart is:** a stainless-steel trolley with an automated integrity tester:
-- gas connection (compressed air or nitrogen),
-- pressure regulator and valves (pressurize the filter to 2500 mbar),
-- pressure sensor (and flow measurement),
-- **Correction (from web search):** automated testers usually do not measure flow on the outlet side. They
-  pressurize the inlet side, close it off, measure how fast the inlet pressure drops (pressure decay), and
-  calculate the diffusion flow from that. Reason: nothing touches the sterile outlet side. A leak in the
-  cart makes the inlet pressure drop faster, so it is counted as filter flow. Temperature changes also
-  affect the result. Our synthetic data simplifies this (reports a flow value; pressure falls faster on a
-  leak).
-- For photos, search "filter integrity test trolley" or "PUPSIT trolley" (supplier pages; keep supplier
-  names out of the repo).
-
-### Is the flow value at StepIndex 1300 the right value?
-Yes. The flow at **StepIndex 1300** is the valid result of a test attempt.
-
-**Why 1300**
-- 1300 = "test complete". The cart has finished measuring; the value stored here is the final result.
-- Before 1300 the value is still changing:
-  - 200-400: pressurizing, flow high and falling.
-  - 500-600: stabilization and checks.
-  - 1200: measuring, flow still settling (incomplete wetting shows it starting high and falling here).
-- After 1300: 1400 releases pressure, 1500 cleans up. Flow values there mean nothing.
-- 9999 = aborted. No valid result; the cart reports 0.
-- SOP-FIT-001: "The final diffusion flow is valid at StepIndex 1300."
-
-**Check it yourself:** for the last attempt of a test, the flow at 1300 should match the summary value
-(`PreIT_Flow` / `PUPSIT_Flow`) approximately (a few hundredths difference from signal noise). If it matches,
-the right rows were found.
+### Which AWS region, and why one region for everything?
+- **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
+  CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
+- Alternative `ap-south-1` (Mumbai): closer, but fewer Bedrock models.
+- **Use one region for everything** (S3, IAM, Bedrock, later the rest). Resources in different regions do
+  not see each other by default, which causes confusing "not found" errors.
 
 ---
 
-## Data exploration
-
-### How do I know what to check next when exploring a new table?
-Don't memorise steps like "split the tag". Ask the same 7 questions of every table, in order. The next
-step comes out of the answers.
-
-1. **What is one row?** Look at `head()`. What makes a row unique (the key)?
-   Signals: timestamp + tag.
-2. **Does each column hold one fact, or several packed together?** If a column hides two facts, you
-   cannot filter or group by either one until you split it.
-3. **What are the distinct values in each text column?** `value_counts()`, `nunique()`. Shows messy
-   variants (e.g. cart name written 4 ways).
-4. **What are the ranges of each number column, per group?** `describe()` grouped by category. Shows
-   units, outliers, impossible values.
-5. **Time:** first and last date, gaps, where the format changes, late rows, duplicates on the key.
-6. **What does the project need from this table?** Work backwards. E.g. later we want "the flow result for
-   each test on each cart". Which columns does that need?
-7. **Compare with `data/README.md`.** Did I find everything it lists? Anything it does not list?
-
-**Example: how "split the tag" comes out of these questions**
-- Q3: `value_counts()` on `tag` shows 36 values like `FITC_A1.DiffFlow`, `FITC_A1.Pressure`.
-- Q2: each tag holds two facts: which cart (`FITC_A1`) and which signal (`DiffFlow`).
-- Q6: we need results per cart and per signal. Packed into one column, you cannot filter "all flow
-  readings for cart A1".
-- So split it. Same reasoning as `FIT_Cycle_Window` in table 1 (start and end in one string).
-
-**How to use it:** put the 7 questions in the top markdown cell of each table notebook and work through
-them in order.
-
----
-
-## Git
-
-### What is the difference between `git fetch`, `git pull` and `git fetch --prune`?
-- **`git fetch`**: asks GitHub what changed (new commits, new or deleted branches) and downloads that info.
-  It does **not** change your files or your current branch; it only updates your laptop's view of GitHub.
-- **`git pull`**: `git fetch` + merge the changes into your current branch. Your files change.
-- **`git fetch --prune`**: fetch, and also remove references to branches that no longer exist on GitHub.
-  Plain `git fetch` keeps those old references, so `git branch -a` keeps showing deleted branches.
-
-Example output of `git fetch --prune`:
-```
- - [deleted]         (none)     -> origin/ci/pytest-workflow
-```
-`[deleted]` = reference removed from the laptop; `(none)` = branch no longer on GitHub.
-
-### Why do I have to delete a branch twice (on GitHub and with `git branch -d`)?
-There are three things with almost the same name. Each delete removes only one:
-
-| Name | What it is | Removed by |
-|---|---|---|
-| `ci/pytest-workflow` on GitHub | the remote branch | "Delete branch" button on the merged PR |
-| `ci/pytest-workflow` on the laptop | your local branch (made with `git checkout -b`) | `git branch -d ci/pytest-workflow` |
-| `origin/ci/pytest-workflow` | the laptop's note that the branch exists on GitHub (remote-tracking reference) | `git fetch --prune` |
-
-- `git branch -d` refuses to delete a branch that is not merged, so you cannot lose work by accident.
-- `git branch -D` (capital D) forces the delete. Avoid unless sure.
-
-**Cleanup after every merged PR:**
-1. Click "Delete branch" on the merged PR (GitHub copy).
-2. `git checkout main` and `git pull` (get the merge onto the laptop).
-3. `git branch -d <branch>` (local copy).
-4. `git fetch --prune` (old reference).
-
-**Pre-merge checklist (before clicking Merge):**
-1. "Files changed" tab: only the files you meant to change.
-2. CI check is green; open the log and check the number of tests passed.
-3. No secrets or large data files in the diff.
-
----
-
-## GitHub CI and branch protection
-
-### What is CI, and why does it run on a fresh machine?
-- **CI (continuous integration):** GitHub runs the tests automatically on every pull request and every push
-  to `main`, and marks the PR green (passed) or red (failed).
-- **The machine (runner):** a virtual machine in GitHub's cloud, created new for each run from a standard
-  image (`runs-on: ubuntu-latest`), and deleted afterwards. It has basic tools but none of the project's
-  packages. Free for public repos.
-- **Why fresh:** the laptop has things the repo does not record (packages installed by hand, a Python
-  version, files not in git like `data/raw/`). A fresh machine installs only what the repo declares, so a
-  pass means the code works **from the repo alone**. Every run starts the same, so old runs cannot affect new
-  ones.
-- **Example:** a test needs `pyarrow`. It is installed on the laptop but not listed in `requirements.txt`.
-  Laptop: green. CI: red, `ModuleNotFoundError`. CI caught the missing dependency.
-
-### What is in our workflow file (`.github/workflows/ci.yaml`)?
-| Part | Ours |
-|---|---|
-| `name` | `Python CI` |
-| `on` | pull requests to `main` and pushes to `main` |
-| `jobs` | one job, `test` (the name shown on the PR and used by branch protection) |
-| `runs-on` | `ubuntu-latest` |
-| `steps` | checkout code → set up Python 3.14 (same as laptop) → `pip install -r requirements.txt` → `pytest -v` |
-
-- `uses:` = a ready-made action (e.g. `actions/checkout@v4`); `run:` = a shell command.
-- `cache: 'pip'`: saves pip's **downloaded** package files between runs, keyed on the content of
-  `requirements.txt`. Install still runs, but skips downloads. A change in `requirements.txt` builds a new cache.
-- `run: |`: several commands, one per line, in the same shell. The step stops at the first failing command.
-- YAML: indentation with spaces, never tabs.
-- **Choices made in review:** no Ruff lint yet (existing code is not formatted, linting comes later); no
-  `if [ -f requirements.txt ]` (a missing file must fail loudly, not be skipped); install only from
-  `requirements.txt` (no unpinned extra packages); Python version = laptop version.
-- First run: 15 tests passed in about 40 s; whole job about 1 min.
-
-### What is branch protection, and what did we set? (decision D-013)
-- **Branch protection:** rules GitHub enforces on one branch (`main`). CI alone only **reports** a red
-  check; branch protection makes it **binding** (cannot merge when red). Together: "CI blocks merges on failure".
-- Set as a **ruleset** `protect-main` (Settings → Rules → Rulesets), enforcement **Active** (Disabled =
-  saved but does nothing), target: default branch. The ruleset name is only a label.
-- **Rules on:** restrict deletions; block force pushes; require a pull request (0 approvals, because you
-  cannot approve your own PR); require status check `test`.
-- **Off:** "Require branches to be up to date" (extra friction when working alone); "Restrict updates".
-- **Restrict updates** = nobody can change `main` at all (push or merge) unless on the bypass list. Every
-  merge would need a bypass, and a bypass also skips CI, so CI would protect nothing. It is for frozen branches.
-- **Bypass list:** Repository admin, "always", so docs can be pushed straight to `main`. GitHub shows
-  "Bypassed rule violations" on such a push. GitHub cannot tell a doc push from a code push: **never use
-  bypass for code merges.**
-
----
-
-## Terraform
+## 6. Terraform
 
 ### What is Terraform, and why do we need it?
 **What it is:** a tool where you **describe** cloud resources in text files (`.tf`), e.g. "an S3 bucket with
@@ -334,6 +430,11 @@ these settings", and Terraform creates, changes or deletes them to match. This i
 6. **Interviews:** the industry standard for this.
 
 The budget alert was made by hand: a one-time safety net needed **before** creating anything that costs money.
+
+### How did I install it on Windows?
+- `winget install --id Hashicorp.Terraform -e --accept-source-agreements` (lowercase "c": `-e` exact match
+  is case-sensitive; `winget search terraform` shows the exact ID).
+- Close and reopen the terminal (PATH updates only in new terminals), then `terraform -version`.
 
 ### What are the basic Terraform blocks, commands and state?
 - **provider** block: which cloud and region (e.g. AWS, `us-east-1`).
@@ -360,18 +461,6 @@ files ↔ state ↔ real AWS. **Never commit it** (can contain sensitive values;
 - It also shows surprises: changes made by hand in the Console (**drift**), a wrong region.
 - **Rule:** anything unexpected in the plan → stop and find out why before applying.
 
-### How did I install it on Windows?
-- `winget install --id Hashicorp.Terraform -e --accept-source-agreements` (lowercase "c": `-e` exact match
-  is case-sensitive; `winget search terraform` shows the exact ID).
-- Close and reopen the terminal (PATH updates only in new terminals), then `terraform -version`.
-
-### Which AWS region, and why one region for everything?
-- **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
-  CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
-- Alternative `ap-south-1` (Mumbai): closer, but fewer Bedrock models.
-- **Use one region for everything** (S3, IAM, Bedrock, later the rest). Resources in different regions do
-  not see each other by default, which causes confusing "not found" errors.
-
 ### What does our S3 bucket file (`infra/s3.tf`) set up, and why?
 | Block | What | Why |
 |---|---|---|
@@ -386,15 +475,6 @@ files ↔ state ↔ real AWS. **Never commit it** (can contain sensitive values;
 Convention (later): `terraform` + `provider` blocks in their own file (e.g. `providers.tf`), resources in
 `s3.tf`; bucket name and region moved into variables ("config in files, not hardcoded").
 
-### What does `depends_on` do?
-- Terraform works out the order **from references** by itself: the lifecycle block refers to
-  `aws_s3_bucket.investigator_bucket.id`, so the bucket is created first.
-- The lifecycle block does **not** refer to the versioning resource, so Terraform sees no link and could
-  create both at the same time. The lifecycle rule acts on old versions, which only exist once versioning
-  is on, so AWS could reject it or apply it oddly.
-- `depends_on = [aws_s3_bucket_versioning.investigator_bucket]` adds the missing link: versioning first.
-- **Rule:** use `depends_on` only for a real dependency that no reference shows.
-
 ### What does `aws_s3_bucket.investigator_bucket.id` mean? Is `id` a number?
 - A **reference** with 3 parts: resource **type** (`aws_s3_bucket`) . **local name** (`investigator_bucket`,
   only used inside Terraform) . **attribute** (`id`).
@@ -405,6 +485,15 @@ Convention (later): `terraform` + `provider` blocks in their own file (e.g. `pro
   policies). See all after apply: `terraform state show aws_s3_bucket.investigator_bucket`.
 - **Why a reference, not the typed name:** (1) the name is written once; rename it and every block follows;
   (2) the reference tells Terraform the order (bucket first).
+
+### What does `depends_on` do?
+- Terraform works out the order **from references** by itself: the lifecycle block refers to
+  `aws_s3_bucket.investigator_bucket.id`, so the bucket is created first.
+- The lifecycle block does **not** refer to the versioning resource, so Terraform sees no link and could
+  create both at the same time. The lifecycle rule acts on old versions, which only exist once versioning
+  is on, so AWS could reject it or apply it oddly.
+- `depends_on = [aws_s3_bucket_versioning.investigator_bucket]` adds the missing link: versioning first.
+- **Rule:** use `depends_on` only for a real dependency that no reference shows.
 
 ### What happens if I change the bucket name?
 - In code: every block follows through `.id`, nothing else to edit.
@@ -457,51 +546,6 @@ No. The lock file is about the **tool** (the provider plugin), not the resources
 never merged leaves AWS resources the code on `main` does not describe. Real teams: plan in the PR, apply
 after the merge.
 
----
-
-## Git and CI: more questions
-
-### How do I delete a branch locally and on GitHub? Does the order matter?
-- **Order does not matter.** Local and remote are separate copies; delete either first.
-- **You cannot delete the branch you are on** (marked `*` in `git branch`). Switch first.
-- **Local:**
-  ```
-  git checkout main
-  git pull                                # brings the merge into local main
-  git branch -d infra/s3-landing-bucket
-  ```
-- **Remote:** the "Delete branch" button on the merged PR, or `git push origin --delete <branch>`.
-- **Leftover reference:** `git fetch --prune`.
-
-| | What it does | When |
-|---|---|---|
-| `git branch -d` | deletes **only if merged**; otherwise refuses ("not fully merged") | always use this |
-| `git branch -D` | deletes **even if not merged**; unmerged work is lost | only when you really want to throw the work away |
-
-If `-d` refuses for a branch that **is** merged on GitHub, you usually forgot `git pull` on `main` (local
-`main` does not know about the merge yet). Pull; do not switch to `-D`.
-
-### Is `.gitignore` pushed to GitHub?
-Yes. `.gitignore` itself is always committed: it is the shared rule list, so every clone and CI ignore
-the same files. What is never pushed are the **files listed in it** (`.env`, `.venv/`, `data/raw/`,
-`*.tfstate`, ...). New Terraform ignore rules go in the same PR as the Terraform code.
-
-### When does CI run: on push, or when I open a PR?
-Depends on the triggers in `ci.yaml` (`push` to `main`, `pull_request` to `main`):
-
-| What you do | CI runs? | Why |
-|---|---|---|
-| `git push` of a feature branch | no | `push` only triggers for `main` |
-| open a PR to `main` | **yes** | `pull_request` trigger |
-| push more commits while the PR is open | **yes, again** | the PR is updated |
-| merge the PR | **yes, once more** | the merge is a new commit on `main` (a push to `main`) |
-| doc push straight to `main` | yes | push to `main` |
-
-- The run after the merge checks the **combined** result on `main`.
-- **Could run on every branch push** (remove the `branches` filter under `push`, or use patterns like
-  `"infra/**"`). Trade-off: feedback before the PR, but every push to an open PR then runs CI **twice**
-  (push + pull_request). Kept as is; for early feedback open a **draft PR** instead.
-
 ### Where and when do I run `terraform apply`?
 - **After the PR is merged, on `main`:** `git checkout main`, `git pull`, `cd infra`, `terraform apply`.
 - No new `init` needed: `.terraform/` stays in `infra/` (ignored by git, untouched by branch switches).
@@ -510,47 +554,3 @@ Depends on the triggers in `ci.yaml` (`push` to `main`, `pull_request` to `main`
   show in `git status`.
 - Later (phase 6, CD): GitHub Actions runs `apply` after a merge, nobody applies from a laptop. Same rule:
   apply only what is on `main`.
-
----
-
-## Data walkthrough: what to remember
-
-### Do I need to remember every detail of each table?
-No: exact counts, dates and percentages are in `DATA_FINDINGS.md`. What matters: the main problems, what
-you do about each one, and your own decisions. **9 points, 3 per table:**
-
-| Table | Must know |
-|---|---|
-| **Assembly summary** | one row per filter assembly (Pre-IT + PUPSIT results), **no batch ID** (match to batches by time) · two formats (Oct 2025) and cart names written 4 ways, which hide duplicates (~1%, resent next day) · junk rows (0 attempts, 12 min) → **quarantine with a reason**, not delete |
-| **Test signals** | stored on change; **flow at step 1300 = the test result** (last flow at or before 1300), test pressure 2500 mbar · two tag formats → one cart ID via `equipment_master.csv` · Questionable readings kept and flagged (D-011) |
-| **MES batches** | each batch **sent twice** (IN_PROGRESS, then final) → keep the latest · **cancelled batches = filter failures, still matched** (D-012) · no overlaps; changeover ~7 h → an assembly in a gap belongs to the **next** batch |
-
-**Corrections from my say-back (things I said wrong):**
-- "For a pharma client" → it is an **independent project on a fictional fill line with synthetic data**.
-- "Cards" → **carts**.
-- "Zero flow = test not completed" → zero happens when there is **no pressure** (idle, release, cleanup); a real
-  reading. Never zero during the test (steps 500-1300). Aborts show step **9999**.
-- "Delete junk rows" → **quarantine with a reason**.
-- Problem statement must include: **a human approves (QA signs, not the system)** and **similar past cases**.
-
-### What about the cancelled batches: how long, and why 0 units?
-| | Completed | Cancelled (13) |
-|---|---|---|
-| Duration | 19 h to 1 d 18 h, median ~1 d 6 h | 7 min to ~15 h, median ~14 h |
-| Tubs / good / rejects | ~2,400 tubs, ~381,000 good | all 0 |
-
-- Filling starts only **after** the filter passed its tests. In these batches the filter failed, then the
-  **replacement assembly also failed** (comment: "filter integrity failure on replacement assembly").
-- So the batch stopped **during filter preparation**, before any syringe was filled → short, 0 units.
-- Clustered: 6 in January 2026, 7 between 30 March and 3 April 2026, several lines → points to a common cause.
-- A cancelled batch still has a start and end time → a window → its failed assemblies can be matched (D-012).
-
-### Why must failed (cancelled) batches be matched to their assemblies?
-- They are the **end result** of the problems the project is about (filter failed, replacement failed,
-  batch lost): the deviations the agent investigates.
-- The match links the failed assembly to **its batch**, which gives the investigation its context: line,
-  crew, time; later filter lot, autoclave cycle, recent maintenance on the cart. Without the match, a failure
-  is a flow value with nothing around it.
-- For early warning they are also the **check**: did the system warn **before** these failures, and how many
-  days before?
-- **Must-have:** if matching drops cancelled batches, the project loses exactly the cases it exists for.
