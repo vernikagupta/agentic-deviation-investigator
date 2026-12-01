@@ -408,6 +408,17 @@ Check when setting up Terraform; there is a standard workaround.
 **Least privilege:** give each identity only the permissions its job needs, nothing more. A bug or a leaked
 credential can then only do limited damage.
 
+**Why should the pipeline use a role and not my admin user? Key phrase: "least privilege limits the blast radius."**
+- **Least privilege:** the role gets only what the job needs (read/write one bucket).
+- **Temporary credentials:** they expire by themselves; no long-term keys to leak.
+- **Blast radius:** if the pipeline has a bug or its credentials leak, the damage is limited to what the role
+  allows (one bucket). With admin rights, the same bug could delete **anything** in the account.
+- **Root account is separate:** root is never used for daily work at all. Daily identity = the `vernika-admin`
+  user; the pipeline's identity = its role.
+- **Interview answer:** "The pipeline uses its own IAM role with least privilege and temporary credentials, so a
+  bug or leaked credential can only touch the one bucket it needs, not the whole account."
+- Decision: role chosen, built later, at the latest before pipeline code writes to S3 (milestone 3).
+
 ### Which AWS region, and why one region for everything?
 - **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
   CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
@@ -523,6 +534,17 @@ Convention (later): `terraform` + `provider` blocks in their own file (e.g. `pro
 
 **Mistake made once:** adding `infra/` to `.gitignore` hid all the Terraform code from git. Ignore the
 generated files, never the folder with the code.
+
+**Why is the state file never committed? Key phrase: "state can hold secrets and changes on every apply, so it
+lives in a protected backend, not in git."**
+1. **Secrets:** the state holds the full details of every resource, including values like database passwords.
+   The repo is public; anything committed can be read by anyone and stays in git history even if deleted later.
+2. **Changes on every apply:** two people applying from different laptops would each commit their own version,
+   overwrite each other, and the record would no longer match AWS.
+- **Proper place in a team:** a **remote backend**: state stored in an S3 bucket with **locking** (only one
+  `apply` at a time). Ours is local on the laptop for now (fine solo); remote state is on the later list.
+- **Interview answer:** "The state can contain sensitive values and changes on every apply, so it's never
+  committed; in a team it goes in a remote backend like S3 with locking."
 
 ### What is `.terraform.lock.hcl`? Is it for recreating the same resources?
 No. The lock file is about the **tool** (the provider plugin), not the resources.
