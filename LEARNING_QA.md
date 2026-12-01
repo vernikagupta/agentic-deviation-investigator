@@ -342,3 +342,69 @@ files ↔ state ↔ real AWS. **Never commit it** (can contain sensitive values;
 - `winget install --id Hashicorp.Terraform -e --accept-source-agreements` (lowercase "c": `-e` exact match
   is case-sensitive; `winget search terraform` shows the exact ID).
 - Close and reopen the terminal (PATH updates only in new terminals), then `terraform -version`.
+
+### Which AWS region, and why one region for everything?
+- **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
+  CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
+- Alternative `ap-south-1` (Mumbai): closer, but fewer Bedrock models.
+- **Use one region for everything** (S3, IAM, Bedrock, later the rest). Resources in different regions do
+  not see each other by default, which causes confusing "not found" errors.
+
+### What does our S3 bucket file (`infra/s3.tf`) set up, and why?
+| Block | What | Why |
+|---|---|---|
+| `terraform { required_providers }` | AWS provider, version `~> 6.0` (any 6.x, not 7) | pin the major version so a new major release cannot break the code |
+| `provider "aws"` | region `us-east-1` | where everything is created |
+| `aws_s3_bucket` | the bucket, with tags; `force_destroy = true` (dev only) | landing zone for the daily drops (milestone 3). `force_destroy` lets `terraform destroy` delete a bucket that still has files. **Never in production.** |
+| `aws_s3_bucket_public_access_block` | all 4 settings `true` | nobody on the internet can read the bucket |
+| `aws_s3_bucket_versioning` | `Enabled` | an overwritten or deleted file keeps its old version (recovery) |
+| `aws_s3_bucket_server_side_encryption_configuration` | `AES256` | files are encrypted at rest (explicit, so it is visible in code) |
+| `aws_s3_bucket_lifecycle_configuration` | delete **old (noncurrent) versions** after 30 days; clean up leftover delete markers | versioning keeps every old copy forever, which costs money. **Current files are never deleted.** |
+
+Convention (later): `terraform` + `provider` blocks in their own file (e.g. `providers.tf`), resources in
+`s3.tf`; bucket name and region moved into variables ("config in files, not hardcoded").
+
+### What does `depends_on` do?
+- Terraform works out the order **from references** by itself: the lifecycle block refers to
+  `aws_s3_bucket.investigator_bucket.id`, so the bucket is created first.
+- The lifecycle block does **not** refer to the versioning resource, so Terraform sees no link and could
+  create both at the same time. The lifecycle rule acts on old versions, which only exist once versioning
+  is on, so AWS could reject it or apply it oddly.
+- `depends_on = [aws_s3_bucket_versioning.investigator_bucket]` adds the missing link: versioning first.
+- **Rule:** use `depends_on` only for a real dependency that no reference shows.
+
+### What does `aws_s3_bucket.investigator_bucket.id` mean? Is `id` a number?
+- A **reference** with 3 parts: resource **type** (`aws_s3_bucket`) . **local name** (`investigator_bucket`,
+  only used inside Terraform) . **attribute** (`id`).
+- `id` = whatever AWS uses to identify that resource. For an S3 bucket it **is the bucket name** (bucket
+  names are globally unique), not a number. For an EC2 server it is a code like `i-0a1b2c3d...`; for an IAM
+  role, the role name.
+- Other attributes: `.bucket` (also the name), `.arn` (full AWS address, `arn:aws:s3:::<name>`, used in IAM
+  policies). See all after apply: `terraform state show aws_s3_bucket.investigator_bucket`.
+- **Why a reference, not the typed name:** (1) the name is written once; rename it and every block follows;
+  (2) the reference tells Terraform the order (bucket first).
+
+### What happens if I change the bucket name?
+- In code: every block follows through `.id`, nothing else to edit.
+- In AWS: **a bucket cannot be renamed.** `plan` shows `-/+` (destroy old, create new) for the bucket and its
+  settings. Files in the old bucket are deleted (or the destroy fails if it is not empty and `force_destroy`
+  is off). Choose the name once and keep it.
+
+### What goes in git and what is ignored for Terraform? Why should git see the `.tf` files?
+**Rule:** code you write → in git; files tools generate → ignored. (Same as Python: commit `.py` and
+`requirements.txt`, ignore `.venv/`, `__pycache__/`.)
+
+| In git | Ignored (`.gitignore`) |
+|---|---|
+| `*.tf` (the infrastructure) | `.terraform/` (downloaded providers, recreated by `init`) |
+| `.terraform.lock.hcl` (pins the exact provider version, like pinned requirements) | `*.tfstate`, `*.tfstate.*` (state and backups; can contain sensitive values) |
+| | `crash.log`, `*.tfvars` (variable files, can hold secrets), `override.tf` (local overrides) |
+
+**Why git must see `s3.tf`:** it **is** the infrastructure.
+1. Record: laptop lost or folder deleted → rebuild the same bucket from the repo.
+2. Review: changes go through a PR, the diff is visible before it is applied.
+3. History: when and why a setting changed (audits, interviews).
+4. Portfolio: shows you can build cloud infrastructure.
+
+**Mistake made once:** adding `infra/` to `.gitignore` hid all the Terraform code from git. Ignore the
+generated files, never the folder with the code.
