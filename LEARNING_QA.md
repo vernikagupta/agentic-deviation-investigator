@@ -434,3 +434,57 @@ No. The lock file is about the **tool** (the provider plugin), not the resources
 **Why apply after the merge:** `main` must always match what is really in AWS. Applying from a branch that is
 never merged leaves AWS resources the code on `main` does not describe. Real teams: plan in the PR, apply
 after the merge.
+
+---
+
+## Git and CI: more questions
+
+### How do I delete a branch locally and on GitHub? Does the order matter?
+- **Order does not matter.** Local and remote are separate copies; delete either first.
+- **You cannot delete the branch you are on** (marked `*` in `git branch`). Switch first.
+- **Local:**
+  ```
+  git checkout main
+  git pull                                # brings the merge into local main
+  git branch -d infra/s3-landing-bucket
+  ```
+- **Remote:** the "Delete branch" button on the merged PR, or `git push origin --delete <branch>`.
+- **Leftover reference:** `git fetch --prune`.
+
+| | What it does | When |
+|---|---|---|
+| `git branch -d` | deletes **only if merged**; otherwise refuses ("not fully merged") | always use this |
+| `git branch -D` | deletes **even if not merged**; unmerged work is lost | only when you really want to throw the work away |
+
+If `-d` refuses for a branch that **is** merged on GitHub, you usually forgot `git pull` on `main` (local
+`main` does not know about the merge yet). Pull; do not switch to `-D`.
+
+### Is `.gitignore` pushed to GitHub?
+Yes. `.gitignore` itself is always committed: it is the shared rule list, so every clone and CI ignore
+the same files. What is never pushed are the **files listed in it** (`.env`, `.venv/`, `data/raw/`,
+`*.tfstate`, ...). New Terraform ignore rules go in the same PR as the Terraform code.
+
+### When does CI run: on push, or when I open a PR?
+Depends on the triggers in `ci.yaml` (`push` to `main`, `pull_request` to `main`):
+
+| What you do | CI runs? | Why |
+|---|---|---|
+| `git push` of a feature branch | no | `push` only triggers for `main` |
+| open a PR to `main` | **yes** | `pull_request` trigger |
+| push more commits while the PR is open | **yes, again** | the PR is updated |
+| merge the PR | **yes, once more** | the merge is a new commit on `main` (a push to `main`) |
+| doc push straight to `main` | yes | push to `main` |
+
+- The run after the merge checks the **combined** result on `main`.
+- **Could run on every branch push** (remove the `branches` filter under `push`, or use patterns like
+  `"infra/**"`). Trade-off: feedback before the PR, but every push to an open PR then runs CI **twice**
+  (push + pull_request). Kept as is; for early feedback open a **draft PR** instead.
+
+### Where and when do I run `terraform apply`?
+- **After the PR is merged, on `main`:** `git checkout main`, `git pull`, `cd infra`, `terraform apply`.
+- No new `init` needed: `.terraform/` stays in `infra/` (ignored by git, untouched by branch switches).
+- Read the plan it shows again, then type `yes` (anything else cancels).
+- `plan` never changes AWS; only `apply` creates. After apply, `terraform.tfstate` appears and must **not**
+  show in `git status`.
+- Later (phase 6, CD): GitHub Actions runs `apply` after a merge, nobody applies from a laptop. Same rule:
+  apply only what is on `main`.
