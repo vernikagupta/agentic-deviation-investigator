@@ -6,3 +6,17 @@ __pycache__/
 # generated data (python -m datagen.generate)
 data/raw/
 data/eval/
+
+# Terraform: ignore generated files only, never the .tf code
+# (commit .terraform.lock.hcl: it pins the exact provider version)
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
