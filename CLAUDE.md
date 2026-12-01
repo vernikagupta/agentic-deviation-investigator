@@ -17,6 +17,11 @@ Read first: `README.md`, `data/README.md` (data dictionary and deliberate data p
 `DATA_FINDINGS.md` (what the walkthrough found per file, with row counts and the silver rule for each;
 add new findings here as she confirms them).
 
+`LEARNING_QA.md` is her revision notes (public). Add an entry **only when she asks**. Put it **into its topic
+section** (1. Domain, 2. Data, 3. Git, 4. GitHub CI and branch protection, 5. AWS, 6. Terraform; a new topic
+gets a new numbered section and a Contents link), basic questions before details. Never append at the bottom;
+merge follow-ups into the existing entry. No company, supplier or personal names.
+
 ## How we work (important)
 1. **Claude writes the code; she directs and understands (decided 2026-11-28, final).** She has a lot to
    learn (theory, this project, AWS, CI/CD, agents) and must not get stuck on syntax. This matches her real
