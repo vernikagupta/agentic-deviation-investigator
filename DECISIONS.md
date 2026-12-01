@@ -96,3 +96,16 @@ One entry per major decision: what we chose, what else we considered, why.
   replacement assembly". These are exactly the deviations the agent must investigate; excluding them would
   cut the link between the failed assemblies and their batch. Cancelled batches have 0 tubs and 0 good
   units, so they have no product impact.
+
+## D-013 Branch protection on `main` with an admin bypass for docs
+- **Chosen:** a GitHub ruleset `protect-main` (Active, target: default branch) with: restrict deletions,
+  block force pushes, require a pull request before merging (0 approvals), require the status check `test`
+  (the CI job). "Require branches to be up to date" is off. Repository admin is on the bypass list
+  ("always"), so docs (CLAUDE.md, LEARNING_QA.md, DATA_FINDINGS.md, DECISIONS.md, other .md) can still be
+  pushed straight to `main`. Code always goes through a PR, and bypass is never used for code merges.
+- **Considered:** no bypass (docs also through PRs); "Restrict updates" (blocks every change to `main`,
+  so every merge would need a bypass, which also skips CI).
+- **Why:** the production standard "CI blocks merges on failure" needs the status check to be enforced,
+  not just reported. Solo project, so required approvals would block every merge (GitHub does not allow
+  approving your own PR). The bypass keeps small doc updates fast. Limit: GitHub cannot tell a doc push
+  from a code push, so "code via PR" relies on discipline for the admin.
