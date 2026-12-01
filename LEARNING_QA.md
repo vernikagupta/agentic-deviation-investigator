@@ -408,3 +408,29 @@ Convention (later): `terraform` + `provider` blocks in their own file (e.g. `pro
 
 **Mistake made once:** adding `infra/` to `.gitignore` hid all the Terraform code from git. Ignore the
 generated files, never the folder with the code.
+
+### What is `.terraform.lock.hcl`? Is it for recreating the same resources?
+No. The lock file is about the **tool** (the provider plugin), not the resources.
+
+| File | What it records | Used for | Git? |
+|---|---|---|---|
+| `s3.tf` | **what** you want (bucket, settings) | recreating the same resources (with state) | commit |
+| `terraform.tfstate` | **what Terraform has created** in AWS | knowing what exists, so it can update or destroy it | ignore |
+| `.terraform.lock.hcl` | **which version of the AWS provider plugin** to download | every `init`, on any machine, uses the same plugin version | commit |
+| `.terraform/` | the downloaded plugin itself (a large program) | running Terraform on this laptop; recreated by `init` | ignore |
+
+- **Provider plugin:** the program that turns `.tf` files into AWS API calls. Versions can differ (new
+  settings, changed defaults, bug fixes).
+- Our lock file: `constraints = "~> 6.0"` (what the code allows), `version = "6.74.0"` (what was picked),
+  `hashes` (fingerprints; a tampered or corrupted download is refused).
+- Without it, `init` next month may pick a newer 6.x, and plans could differ between machines. With it,
+  everyone uses 6.74.0 until a deliberate `terraform init -upgrade`.
+- Created by `terraform init`, so run `init` (and `plan`) **before** committing.
+
+### In which order: edit, init, plan, commit, apply?
+1. Edit `.tf` → 2. `terraform init` → 3. `terraform plan` (read it, fix anything unexpected) → 4. commit
+(`.tf` + lock file), push, PR → 5. CI green, merge → 6. `terraform apply` **from `main`**.
+
+**Why apply after the merge:** `main` must always match what is really in AWS. Applying from a branch that is
+never merged leaves AWS resources the code on `main` does not describe. Real teams: plan in the PR, apply
+after the merge.
