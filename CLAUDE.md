@@ -120,7 +120,8 @@ Terraform.
   - **Step 6, IAM `pipeline` role (least privilege, read/write only this bucket): she chose to build it, but
     later.** Build it at the latest before any pipeline code writes to S3 (milestone 3), so the pipeline
     never runs as admin. Remind her then. Later also: bucket name/region into variables; remote state.
-    Say-backs for tables 1–3 still pending.
+    Say-backs done 2026-12-01: problem statement strong; signals good; assembly summary main idea right;
+    MES weakest (re-check MES next session). Must-knows and corrections are in LEARNING_QA.md.
   - Pre-merge checks not yet a habit: she merged PR 1 without reviewing the diff. Remind her next PR.
 - **Open question to her (simple version, answer pending):** assembly on cart B1 (line B), cycle
   3 Nov 2025 07:10–12:42 UTC. Line B batches: B405095 COMPLETED 1 Nov 18:02 – 2 Nov 22:37; B556224
