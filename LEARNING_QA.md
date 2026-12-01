@@ -76,6 +76,28 @@ Still much safer than access keys, which never expire on their own.
 **For later:** some tools (possibly Terraform, boto3) may not read `aws login` credentials directly yet.
 Check when setting up Terraform; there is a standard workaround.
 
+### What is the difference between an IAM user and an IAM role? Do I need a role if I already have a user?
+| | IAM **user** (e.g. `vernika-admin`) | IAM **role** |
+|---|---|---|
+| Who it is for | a **person** | a **job**: a program, a service, or a person doing one specific task |
+| How you get access | sign in (`aws login`) | someone or something **assumes** it; AWS gives temporary credentials |
+| Permissions here | admin: can do everything in the account | only what is listed (e.g. read/write **one bucket**) |
+
+**Who will access our bucket:**
+1. Me now (Console, Terraform): the admin user is fine.
+2. The ingestion pipeline (milestone 3): a program. Running it with admin rights means a bug could delete or
+   change **anything** in the account, not just this bucket.
+3. Later the app on ECS and GitHub Actions (CD): these **must** use roles. Never give a service personal admin
+   access or long-term access keys.
+
+**Is a role needed right now?** Strictly not yet (only I use AWS). Options:
+- **A. Build a `pipeline` role now:** can only read/write this bucket; assume it when running the pipeline, so
+  it runs with least privilege from day one. Small (~30-40 lines of Terraform); common interview topic.
+- **B. Defer:** pipeline runs as admin for now; roles in phase 6 when ECS and CD need them.
+
+**Least privilege:** give each identity only the permissions its job needs, nothing more. A bug or a leaked
+credential can then only do limited damage.
+
 ---
 
 ## Data
