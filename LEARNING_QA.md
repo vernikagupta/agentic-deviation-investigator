@@ -242,3 +242,103 @@ There are three things with almost the same name. Each delete removes only one:
 1. "Files changed" tab: only the files you meant to change.
 2. CI check is green; open the log and check the number of tests passed.
 3. No secrets or large data files in the diff.
+
+---
+
+## GitHub CI and branch protection
+
+### What is CI, and why does it run on a fresh machine?
+- **CI (continuous integration):** GitHub runs the tests automatically on every pull request and every push
+  to `main`, and marks the PR green (passed) or red (failed).
+- **The machine (runner):** a virtual machine in GitHub's cloud, created new for each run from a standard
+  image (`runs-on: ubuntu-latest`), and deleted afterwards. It has basic tools but none of the project's
+  packages. Free for public repos.
+- **Why fresh:** the laptop has things the repo does not record (packages installed by hand, a Python
+  version, files not in git like `data/raw/`). A fresh machine installs only what the repo declares, so a
+  pass means the code works **from the repo alone**. Every run starts the same, so old runs cannot affect new
+  ones.
+- **Example:** a test needs `pyarrow`. It is installed on the laptop but not listed in `requirements.txt`.
+  Laptop: green. CI: red, `ModuleNotFoundError`. CI caught the missing dependency.
+
+### What is in our workflow file (`.github/workflows/ci.yaml`)?
+| Part | Ours |
+|---|---|
+| `name` | `Python CI` |
+| `on` | pull requests to `main` and pushes to `main` |
+| `jobs` | one job, `test` (the name shown on the PR and used by branch protection) |
+| `runs-on` | `ubuntu-latest` |
+| `steps` | checkout code → set up Python 3.14 (same as laptop) → `pip install -r requirements.txt` → `pytest -v` |
+
+- `uses:` = a ready-made action (e.g. `actions/checkout@v4`); `run:` = a shell command.
+- `cache: 'pip'`: saves pip's **downloaded** package files between runs, keyed on the content of
+  `requirements.txt`. Install still runs, but skips downloads. A change in `requirements.txt` builds a new cache.
+- `run: |`: several commands, one per line, in the same shell. The step stops at the first failing command.
+- YAML: indentation with spaces, never tabs.
+- **Choices made in review:** no Ruff lint yet (existing code is not formatted, linting comes later); no
+  `if [ -f requirements.txt ]` (a missing file must fail loudly, not be skipped); install only from
+  `requirements.txt` (no unpinned extra packages); Python version = laptop version.
+- First run: 15 tests passed in about 40 s; whole job about 1 min.
+
+### What is branch protection, and what did we set? (decision D-013)
+- **Branch protection:** rules GitHub enforces on one branch (`main`). CI alone only **reports** a red
+  check; branch protection makes it **binding** (cannot merge when red). Together: "CI blocks merges on failure".
+- Set as a **ruleset** `protect-main` (Settings → Rules → Rulesets), enforcement **Active** (Disabled =
+  saved but does nothing), target: default branch. The ruleset name is only a label.
+- **Rules on:** restrict deletions; block force pushes; require a pull request (0 approvals, because you
+  cannot approve your own PR); require status check `test`.
+- **Off:** "Require branches to be up to date" (extra friction when working alone); "Restrict updates".
+- **Restrict updates** = nobody can change `main` at all (push or merge) unless on the bypass list. Every
+  merge would need a bypass, and a bypass also skips CI, so CI would protect nothing. It is for frozen branches.
+- **Bypass list:** Repository admin, "always", so docs can be pushed straight to `main`. GitHub shows
+  "Bypassed rule violations" on such a push. GitHub cannot tell a doc push from a code push: **never use
+  bypass for code merges.**
+
+---
+
+## Terraform
+
+### What is Terraform, and why do we need it?
+**What it is:** a tool where you **describe** cloud resources in text files (`.tf`), e.g. "an S3 bucket with
+these settings", and Terraform creates, changes or deletes them to match. This is called
+**infrastructure as code**.
+
+**Why (instead of clicking in the AWS Console):**
+1. The project will need many resources (S3, IAM roles, later ECS, RDS, ElastiCache, Secrets Manager,
+   CloudWatch). Clicking them correctly by hand is slow and error-prone.
+2. **Rebuild exactly:** the files are the full record; delete everything, run Terraform, same setup again.
+3. **Delete everything to save money:** `terraform destroy` removes all it created, with no forgotten leftovers.
+4. **Changes go through git and PRs:** diff, review, history. `terraform plan` shows the change before it happens.
+5. **No hidden settings:** every setting is written down.
+6. **Interviews:** the industry standard for this.
+
+The budget alert was made by hand: a one-time safety net needed **before** creating anything that costs money.
+
+### What are the basic Terraform blocks, commands and state?
+- **provider** block: which cloud and region (e.g. AWS, `us-east-1`).
+- **resource** block: one thing to create (e.g. an S3 bucket).
+
+| Command | What it does | Changes AWS? |
+|---|---|---|
+| `terraform init` | downloads the provider plugin into `.terraform/`; once per folder and when providers change | no |
+| `terraform plan` | compares files with what exists, **shows** what it would create/change/delete | no |
+| `terraform apply` | shows the plan, asks "yes?", then **makes** the changes | yes |
+| `terraform destroy` | deletes everything this folder created | yes |
+
+Loop: edit `.tf` → `plan` → read it → `apply` → repeat.
+
+**State (`terraform.tfstate`):** Terraform's record of what it created (IDs, settings). `plan` compares
+files ↔ state ↔ real AWS. **Never commit it** (can contain sensitive values; goes in `.gitignore` with
+`.terraform/`). **Never delete it** while resources exist, or Terraform forgets them.
+
+### Why always run `terraform plan` and read it before `apply`?
+`plan` is a preview of what this run will do, before `apply` changes the live resources. Read it, don't just run it:
+- Symbols: `+` create, `~` update in place, `-` destroy, `-/+` **destroy and recreate** (replace).
+- Danger: `-/+` on something holding data. Some changes (e.g. renaming a bucket) delete the old resource
+  and create a new one; its files are lost.
+- It also shows surprises: changes made by hand in the Console (**drift**), a wrong region.
+- **Rule:** anything unexpected in the plan → stop and find out why before applying.
+
+### How did I install it on Windows?
+- `winget install --id Hashicorp.Terraform -e --accept-source-agreements` (lowercase "c": `-e` exact match
+  is case-sensitive; `winget search terraform` shows the exact ID).
+- Close and reopen the terminal (PATH updates only in new terminals), then `terraform -version`.
