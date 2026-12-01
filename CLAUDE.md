@@ -111,7 +111,14 @@ Terraform.
     3 "done when" answers.
   - **Table 3 `mes/batches.csv`: done** (findings mes/batches #1–#12, decision D-012: match assemblies to
     completed and cancelled batches; product impact only completed). Pending: say-back.
-  - **Next:** milestone 2 (AWS basics + minimal CI, which she writes herself). Say-backs for tables 1–3 pending.
+  - **Milestone 2 in progress.** Done: CI workflow `.github/workflows/ci.yaml` (pytest on PRs and pushes to
+    main, Python 3.14; PR #7); ruleset `protect-main` (PR required, status check `test`, admin bypass for docs;
+    D-013); budget `vernika-ml-sandbox-budget` ($10/month, email at 85%/100% actual and 100% forecast);
+    Terraform 1.17.2; S3 bucket `agentic-deviation-investigator-dev-2026` in us-east-1 via `infra/s3.tf`
+    (public access blocked, versioning, AES256, noncurrent versions expire after 30 days, force_destroy for dev;
+    PR #8, applied from main; local state in `infra/terraform.tfstate`, ignored).
+  - **Next:** step 6, IAM role with least-privilege access to the bucket (she writes the Terraform). Later:
+    move bucket name/region into variables; remote state. Say-backs for tables 1–3 still pending.
   - Pre-merge checks not yet a habit: she merged PR 1 without reviewing the diff. Remind her next PR.
 - **Open question to her (simple version, answer pending):** assembly on cart B1 (line B), cycle
   3 Nov 2025 07:10–12:42 UTC. Line B batches: B405095 COMPLETED 1 Nov 18:02 – 2 Nov 22:37; B556224
