@@ -122,9 +122,12 @@ Terraform.
     Terraform 1.17.2; S3 bucket `agentic-deviation-investigator-dev-2026` in us-east-1 via `infra/s3.tf`
     (public access blocked, versioning, AES256, noncurrent versions expire after 30 days, force_destroy for dev;
     PR #8, applied from main; local state in `infra/terraform.tfstate`, ignored).
-  - **Step 6, IAM `pipeline` role (least privilege, read/write only this bucket): she chose to build it, but
-    later.** Build it at the latest before any pipeline code writes to S3 (milestone 3), so the pipeline
-    never runs as admin. Remind her then. Later also: bucket name/region into variables; remote state.
+  - **Milestone 3 started. Step 1, IAM role:** `infra/iam.tf` written block by block (she typed blocks 1-4,
+    Claude wrote block 5 and comments at her request), validated, committed and pushed on branch
+    `infra/iam-pipeline-role` (commit 906004e). **Not yet planned, PR'd, merged or applied.** She found IAM
+    hard and will re-read it focused first (LEARNING_QA: Terraform syntax entry, IAM role table, ARN). Next:
+    ask which block is unclear → `aws login` → plan (expect 3 to add, bucket unchanged) → PR → merge → apply
+    from main → CLI profile that assumes the role. Later: bucket name/region into variables; remote state.
     Say-backs done 2026-12-01: problem statement strong; signals good; assembly summary main idea right;
     MES weakest (re-check MES next session). Must-knows and corrections are in LEARNING_QA.md.
   - Pre-merge checks not yet a habit: she merged PR 1 without reviewing the diff. Remind her next PR.
