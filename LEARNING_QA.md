@@ -9,6 +9,7 @@ Learning notes from building this project. Organised by topic; in each section t
 - [4. GitHub CI and branch protection](#4-github-ci-and-branch-protection)
 - [5. AWS](#5-aws)
 - [6. Terraform](#6-terraform)
+- [7. Data pipeline](#7-data-pipeline)
 
 ---
 
@@ -154,6 +155,15 @@ you do about each one, and your own decisions. **9 points, 3 per table:**
   reading. Never zero during the test (steps 500-1300). Aborts show step **9999**.
 - "Delete junk rows" → **quarantine with a reason**.
 - Problem statement must include: **a human approves (QA signs, not the system)** and **similar past cases**.
+- MES re-check: the product is **prefilled syringes**, not vials; `total_good` and `rejects` count **syringes**,
+  `tubs_processed` counts tubs (trays holding many syringes). One row = **one version** of a batch record; the
+  `IN_PROGRESS` row has no end and no counts → **keep the latest** by `record_updated_at`.
+- Say the decision, not only the reason: **D-012** = cancelled batches **included in matching**, **excluded from
+  product impact** (0 syringes filled).
+- Words: an **anomaly** is the early **signal** (e.g. drifting flow); a cancelled batch is the **failure /
+  deviation** the anomaly should warn about.
+- Changeover gap → **next** batch, because filter preparation happens **before** filling: the assembly is
+  being prepared for the upcoming batch.
 
 ### What about the cancelled batches: how long, and why 0 units?
 | | Completed | Cancelled (13) |
@@ -419,6 +429,36 @@ credential can then only do limited damage.
   bug or leaked credential can only touch the one bucket it needs, not the whole account."
 - Decision: role chosen, built later, at the latest before pipeline code writes to S3 (milestone 3).
 
+### How is an IAM role built? What are the trust policy and the permission policy?
+A role = an identity with **two** policies:
+
+| Policy | Question it answers | Our pipeline role |
+|---|---|---|
+| **Trust policy** | **who** is allowed to **assume** (use) the role | my IAM user `vernika-admin` (later: ECS, GitHub Actions) |
+| **Permission policy** | **what** the role can do once assumed | only our bucket: list, read, write |
+
+**Three Terraform resources (`infra/iam.tf`):**
+1. `aws_iam_role`: the role, with the trust policy inside (`assume_role_policy`).
+2. `aws_iam_policy`: the permission policy.
+3. `aws_iam_role_policy_attachment`: attaches the policy to the role.
+
+**Least-privilege permissions:**
+- `s3:ListBucket` on the **bucket** (`aws_s3_bucket.investigator_bucket.arn`).
+- `s3:GetObject`, `s3:PutObject` on the **objects** inside it (ARN + `/*`).
+- Listing is an action on the bucket; reading/writing are actions on objects. Mixing them up is a common
+  cause of "access denied".
+- **No `s3:DeleteObject`** for now: the pipeline only reads and writes; versioning protects overwrites. Add
+  delete deliberately only if a step needs it.
+
+**Tips:**
+- Write policies with the `aws_iam_policy_document` data source (Terraform blocks, not raw JSON): easier to
+  read, fewer syntax errors.
+- Never type the account number in code (public repo; config not hardcoded): `data "aws_caller_identity"`
+  gives the current account ID. The user ARN has the form `arn:aws:iam::<account-id>:user/vernika-admin`.
+- Name the role clearly (e.g. `adi-pipeline-role`) so its purpose is obvious in the Console.
+- **Use:** an AWS CLI **profile** that assumes the role; the pipeline runs with that profile, so it has only
+  the role's permissions, not admin rights.
+
 ### Which AWS region, and why one region for everything?
 - **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
   CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
@@ -589,3 +629,31 @@ after the merge.
   `plan` may even try to delete what was created.
 - **Interview answer:** "We apply from `main` so the approved code always matches what's really in AWS;
   applying from a branch causes drift between `main` and AWS."
+
+---
+
+## 7. Data pipeline
+
+### What are landing, bronze, silver and gold? What is milestone 3?
+Data moves through layers; each layer has one job:
+
+| Layer | What happens | Cleaning? | Milestone |
+|---|---|---|---|
+| **Landing** | daily drops arrive in S3 **exactly as the source systems sent them** (CSV, JSON, messy) | none | 3 |
+| **Bronze** | same data, converted to **Parquet**, plus **source columns** on every row (`source_file`, `drop_date`, `ingested_at`) | **none**, only the format changes | 3 |
+| **Silver** | cleaning: the `DATA_FINDINGS.md` rules (dedupe, cart names, quarantine) | yes | 4 |
+| **Gold** | one row per assembly, matched to its batch | joins | 5 |
+
+**Milestone 3 builds:** (1) IAM pipeline role (I write the Terraform); (2) landing upload: each daily drop to
+`s3://<bucket>/landing/<date>/...` (copies how the plant's systems deliver files); (3) bronze job: landing →
+Parquet in `bronze/` with source columns; (4) tests, run by CI on every PR.
+
+**Why bronze if it does not clean anything:**
+- **A safe, unchanged copy:** a wrong silver rule is fixed and rerun from bronze; never re-request data from the source.
+- **Parquet:** much faster and smaller than CSV, and keeps column types.
+- **Source columns:** every row traceable to its file → GMP audit trail, and evidence for the agent later.
+
+**Two production rules:**
+- **Incremental:** each run processes only **new** drops, not all 2 years again.
+- **Idempotent:** running the same drop twice gives the **same result**, no duplicate rows.
+
