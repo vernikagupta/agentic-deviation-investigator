@@ -459,6 +459,47 @@ A role = an identity with **two** policies:
 - **Use:** an AWS CLI **profile** that assumes the role; the pipeline runs with that profile, so it has only
   the role's permissions, not admin rights.
 
+**Our file `infra/iam.tf` (role `adi-pipeline-role`), block by block:**
+
+| # | Block | What it does | Creates in AWS? |
+|---|---|---|---|
+| 1 | `data "aws_caller_identity" "current" {}` | looks up who runs Terraform: `.account_id`, `.arn` of my user (never typed: public repo) | no (lookup) |
+| 2 | `data "aws_iam_policy_document" "pipeline_trust"` | trust policy: `principals` (type `"AWS"`, my user's ARN) = **who**; `actions = ["sts:AssumeRole"]` = **what is allowed** | no (builds text) |
+| 3 | `resource "aws_iam_role" "pipeline"` | the role; `name = "adi-pipeline-role"` (Console name), `assume_role_policy` = block 2 `.json` | **yes** |
+| 4 | `data "aws_iam_policy_document" "pipeline_permissions"` | permission rules: `ListBucket` on the bucket ARN; `GetObject`/`PutObject` on ARN + `/*` | no (builds text) |
+| 5a | `resource "aws_iam_policy" "pipeline_s3"` | makes the rules from block 4 a real policy in AWS (`adi-pipeline-s3-access`) | **yes** |
+| 5b | `resource "aws_iam_role_policy_attachment" "pipeline_s3"` | attaches the policy (5a) to the role (3) | **yes** |
+
+Chain: block 1 (who am I) → block 2 (trust rule) → block 3 (**role**) ← attachment (5b) ← policy (5a) ← block 4 (rules).
+
+- **`data` means two things:** `aws_caller_identity` **looks up** something in AWS; `aws_iam_policy_document`
+  only **builds** policy text locally. Neither creates anything; `resource` creates.
+- **Local name vs AWS name:** `pipeline` (in `resource "aws_iam_role" "pipeline"`) is only for Terraform, to
+  refer to the role from other blocks; `adi-pipeline-role` (`name = ...`) is what AWS and the Console show.
+- **Why `/*` only on read/write:** reading and writing act on **files**, so the rule must cover every file
+  (`/*`); listing acts on the **bucket**, so no `/*`. Mixed up → "Access Denied".
+- **Why the attachment:** a policy on its own does nothing until it is attached to an identity (role or user).
+- **Status:** written and validated on branch `infra/iam-pipeline-role` (not yet planned, merged or applied).
+  Expected plan: 3 to add (role, policy, attachment), 0 changes to the bucket.
+
+### What is an ARN?
+**ARN = Amazon Resource Name:** the full, unique address of anything in AWS. A plain name (e.g.
+`vernika-admin`) can exist in many accounts; an ARN points to exactly one thing.
+
+Format: `arn : aws : <service> : <region> : <account-id> : <resource>`
+
+| Thing | ARN |
+|---|---|
+| our bucket | `arn:aws:s3:::agentic-deviation-investigator-dev-2026` |
+| every file in it | `arn:aws:s3:::agentic-deviation-investigator-dev-2026/*` |
+| my user | `arn:aws:iam::<account-id>:user/vernika-admin` |
+| the pipeline role | `arn:aws:iam::<account-id>:role/adi-pipeline-role` |
+
+- Empty parts: S3 bucket names are unique worldwide (no region, no account); IAM is global (no region).
+- Used in **policies** to say exactly which thing a rule applies to: trust policy `identifiers` = my user's
+  ARN ("my user `vernika-admin` may assume this role"); permission `resources` = the bucket's ARN.
+- In Terraform you rarely type ARNs: `aws_s3_bucket.investigator_bucket.arn`, `data.aws_caller_identity.current.arn`.
+
 ### Which AWS region, and why one region for everything?
 - **`us-east-1` (N. Virginia)**: widest Bedrock (Claude) model choice, new models appear there first; the
   CLI was already set to it; the data is synthetic, so no rule that it must stay in India.
@@ -485,6 +526,32 @@ these settings", and Terraform creates, changes or deletes them to match. This i
 6. **Interviews:** the industry standard for this.
 
 The budget alert was made by hand: a one-time safety net needed **before** creating anything that costs money.
+
+### How do I read Terraform syntax?
+Every block has the same shape (example from `s3.tf`):
+```hcl
+resource "aws_s3_bucket" "investigator_bucket" {
+  bucket = "agentic-deviation-investigator-dev-2026"
+}
+```
+
+| Part | Example | Meaning |
+|---|---|---|
+| keyword | `resource` | kind of block: `resource` = **create** something; `data` = **look up / build** something (creates nothing) |
+| type | `"aws_s3_bucket"` | **which** AWS thing; fixed names from the AWS provider |
+| local name | `"investigator_bucket"` | **my** name for it, only used inside Terraform |
+| `{ }` | between the braces | the settings |
+| `key = value` | `bucket = "..."` | one setting |
+
+- **Text vs list:** `"Allow"` = text; `["s3:GetObject", "s3:PutObject"]` = list (square brackets, commas),
+  even with one item: `["sts:AssumeRole"]`.
+- **Block inside a block** (no `=`): `versioning_configuration { status = "Enabled" }`, `statement { ... }`.
+- **Using another block's value (dots):** type . local name . attribute, e.g.
+  `aws_s3_bucket.investigator_bucket.arn`. For `data` blocks add `data.` in front:
+  `data.aws_caller_identity.current.arn`.
+- **Insert a value into text:** `"${aws_s3_bucket.investigator_bucket.arn}/*"`.
+- Terraform reads **all** `.tf` files in the folder together, so `iam.tf` can use blocks from `s3.tf`.
+- `terraform fmt` lines up spacing; `terraform validate` checks the syntax (no AWS login needed).
 
 ### How did I install it on Windows?
 - `winget install --id Hashicorp.Terraform -e --accept-source-agreements` (lowercase "c": `-e` exact match
