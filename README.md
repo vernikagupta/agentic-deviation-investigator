@@ -7,6 +7,12 @@ approving the conclusion.
 
 Independent project. All data is synthetic and fictional.
 
+## Dataset
+The generated dataset is published on Hugging Face:
+[Vernika/pharma-fill-line-deviations](https://huggingface.co/datasets/Vernika/pharma-fill-line-deviations)
+(CC BY 4.0). It holds all 15 source tables as Parquet, the original daily drops as a zip, the reference
+files, the SOPs and the answer key, so you can use the data without running the generator.
+
 ## Status
 - [x] Synthetic dataset v2: 2 years of daily drops from 9 source systems plus reference data and SOPs,
   planted scenarios, answer key
