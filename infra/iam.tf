@@ -6,6 +6,8 @@
 data "aws_caller_identity" "current" {}
 
 # Trust policy: only my user may assume the pipeline role
+# Direction (who wears who): your local AWS CLI user puts on (assumes) the adi-pipeline-role badge
+#   your local user ──(assumes)──▶ adi-pipeline-role
 # (data here BUILDS policy text locally; it does not look anything up)
 data "aws_iam_policy_document" "pipeline_trust" {
   statement {                    # one rule
@@ -28,6 +30,10 @@ resource "aws_iam_role" "pipeline" {
 }
 
 # Permission rules: what the role may do, and on what (only our bucket, no delete)
+#   s3:ListBucket → list files
+#   s3:GetObject  → read files
+#   s3:PutObject  → write/upload files
+#   (No s3:DeleteObject → cannot delete!)
 data "aws_iam_policy_document" "pipeline_permissions" {
   statement {
     effect    = "Allow"

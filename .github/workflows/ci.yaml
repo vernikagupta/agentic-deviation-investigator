@@ -1,29 +1,38 @@
+# Display name shown in the GitHub Actions tab
 name: Python CI
 
+# When this workflow automatically runs
 on:
   push:
-    branches: [ "main" ]
+    # branches: [ "main" ] # On every direct push to main
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main" ] # On every PR opened or updated against main
 
+# Tasks to execute when triggered
 jobs:
   test:
+    # Spin up a fresh, blank Ubuntu Linux machine for each run
+    # (catches "works on my laptop" issues)
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Copy the repository files onto the fresh machine
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # 2. Install Python and cache pip downloads to speed up future runs
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
           cache: 'pip'
 
+      # 3. Upgrade pip and install all project dependencies
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # 4. Run the test suite (verbose output); fails the check if any test fails
       - name: Run tests with pytest
         run: pytest -v
