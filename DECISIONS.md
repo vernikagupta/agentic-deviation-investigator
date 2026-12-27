@@ -109,3 +109,18 @@ One entry per major decision: what we chose, what else we considered, why.
   not just reported. Solo project, so required approvals would block every merge (GitHub does not allow
   approving your own PR). The bypass keeps small doc updates fast. Limit: GitHub cannot tell a doc push
   from a code push, so "code via PR" relies on discipline for the admin.
+
+## D-014 Landing never overwrites a delivered file; conflicts go to a separate folder for a person to decide
+- **Chosen:** if a file arrives with the same path as a stored file but different content (different MD5),
+  it is not uploaded over the original. It is stored under
+  `landing/conflicts/<date>/<system>/<file>__<received UTC>__<md5 start>.csv`, logged with both checksums,
+  and an alert is raised. A person checks with the source team: an approved correction is promoted as a newer
+  delivery for that day (silver rebuilds it); a rejected file stays in `conflicts/` as evidence. The decision is
+  recorded. Identical re-sends are still skipped.
+- **Considered:** B) allow the overwrite and make bronze rebuild the day automatically; rely on S3 versioning.
+- **Why:** landing is the record of what was received. Under GMP, received data must not change silently; an
+  investigation could otherwise give a different answer next month without anyone knowing the input changed.
+  S3 versioning keeps the old version but still changes the "current" file silently, and bronze (which skips
+  days already built) would not notice. Trade-off accepted: a real correction waits until a person reviews it;
+  conflicts should be rare. Full landing design: `docs/LANDING_DESIGN.md`.
+

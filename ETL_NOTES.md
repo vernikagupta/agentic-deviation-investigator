@@ -57,7 +57,7 @@ this project. Keep adding new sections as each layer is built.
 1. **Least-privilege connection:** Connect to S3 using a limited IAM role/profile (like `adi-pipeline`), never your admin user.
 2. **Manifest check:** Confirm the day's `manifest.json` (packing slip) exists. If missing → log it and skip that day (don't crash the rest).
 3. **Completeness check:** Confirm every file listed in `manifest.json` exists locally *before* uploading anything (no half-uploaded days).
-4. **Idempotency + content check:** Before uploading a file, check if it's already in S3 with the **same size AND same hash (MD5/`ETag`)**. Same → skip. Different → upload.
+4. **Idempotency + content check:** Before uploading a file, check if it's already in S3 with the **same size AND same hash (MD5/`ETag`)**. Same → skip. Different → **conflict: never overwrite**, store under `landing/conflicts/` and alert (D-014, full design in `docs/LANDING_DESIGN.md`).
 5. **Immutable path + manifest last:** Upload to a predictable prefix with the date (`landing/drops/<date>/<system>/<file>`), and upload **`manifest.json` last** (so downstream Bronze only sees it once every CSV is safely in S3).
 6. **Summary & error handling:** Log how many files uploaded/skipped and any problem days — and never swallow real AWS errors (only treat `404`/`NoSuchKey` as "not uploaded yet").
 - **Library:** `boto3` (AWS SDK for Python) talks to S3.
