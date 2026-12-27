@@ -92,8 +92,10 @@ landing/_runs/<run timestamp>.json                    run record (section 6)
   problem visible and forces a decision.
 
 **When a person resolves a conflict**
-- Real correction from the source → approved. The new file is promoted as a newer delivery for that day;
-  silver rebuilds that day. The original stays in landing as history.
+- Real correction from the source → approved. The new file is added as a new delivery version, e.g.
+  `landing/drops/2026-12-25/v2/autoclave/cycles.csv` with its own `v2/manifest.json` listing only the corrected
+  files. Bronze builds it into `.../drop_date=2026-12-25/version=2/`, and silver uses the highest version of
+  each file (D-016). The original stays in landing as history.
 - Error → rejected. The file stays in `conflicts/` as evidence and is never used.
 - The decision is recorded (who, when, what was decided, who at the source confirmed it). In practice the
   source team is contacted by email or call; the record matters because an auditor may ask months later why a

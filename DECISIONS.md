@@ -139,3 +139,18 @@ One entry per major decision: what we chose, what else we considered, why.
   assemblies matched to MES batches) must check that every system they need is complete for that day, or build
   the day marked incomplete and update it when the late system arrives. This check is needed with either
   manifest design.
+
+## D-016 Approved corrections become a new delivery version; bronze builds that version
+- **Chosen:** when a person approves a conflict (D-014), the corrected file is added to landing as a new
+  delivery version for that day, e.g. `landing/drops/2026-12-25/v2/autoclave/cycles.csv`, with its own
+  `v2/manifest.json` (uploaded last) that lists **only the corrected files**. The original (v1) is never
+  changed. Bronze treats the new version as new input and writes it to its own partition, e.g.
+  `bronze/autoclave/cycles/drop_date=2026-12-25/version=2/part.parquet`; version 1 stays. Silver uses, for
+  each file of a day, the highest version available. **Status: planned**, built together with the conflict
+  handling.
+- **Considered:** 2) bronze compares landing fingerprints (MD5 / S3 version ID) and rebuilds a day when they
+  change; 3) a manual "rebuild this day" marker created when the correction is approved.
+- **Why:** keeps landing and bronze append-only, consistent with D-014: nothing is overwritten and both
+  versions stay traceable. Bronze needs no special rebuild logic, because a new version is simply a new file.
+  Option 2 allows changes in landing and overwrites bronze history; option 3 depends on a person remembering
+  the marker. A fingerprint check can still be added later as a safety net that alerts on unexpected changes.
