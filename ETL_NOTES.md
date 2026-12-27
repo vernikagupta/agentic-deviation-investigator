@@ -8,7 +8,9 @@ this project. Keep adding new sections as each layer is built.
 2. [The 4 Layers (Medallion Pattern)](#2-the-4-layers-medallion-pattern)
 3. [Key Concept: Idempotency](#3-key-concept-idempotency)
 4. [Landing Layer Design](#4-landing-layer-design)
-5. [Security: Running the Pipeline with Least Privilege](#5-security-running-the-pipeline-with-least-privilege)
+5. [Landing Design Decisions, Trade-offs & Production](#5-landing-design-decisions-trade-offs--production)
+6. [Bronze Layer Design & Trade-offs](#6-bronze-layer-design--trade-offs)
+7. [Security: Running the Pipeline with Least Privilege](#7-security-running-the-pipeline-with-least-privilege)
 
 ---
 
@@ -60,7 +62,66 @@ this project. Keep adding new sections as each layer is built.
 6. **Summary & error handling:** Log how many files uploaded/skipped and any problem days — and never swallow real AWS errors (only treat `404`/`NoSuchKey` as "not uploaded yet").
 - **Library:** `boto3` (AWS SDK for Python) talks to S3.
 
-## 5. Security: Running the Pipeline with Least Privilege
+## 5. Landing Design Decisions, Trade-offs & Production
+
+### Key design decisions & trade-offs
+1. **Separate `landing/` copy (vs. straight CSV → Parquet):**
+   - *Why:* Untouched raw proof for GMP audits; if Bronze has a bug, re-run from Landing without asking 9 systems to re-send data.
+   - *Trade-off:* Tiny extra storage cost and one extra hop.
+2. **Daily batch drops (vs. real-time streaming):**
+   - *Why:* GMP source systems export once per day (no direct DB access). Way simpler and cheaper than Kafka/Kinesis.
+   - *Trade-off:* Up to 24 h latency (fine for trends and 2–6 week investigations).
+3. **`manifest.json` uploaded last (vs. no manifest):**
+   - *Why:* Commit signal proving all CSVs for the day are safely in S3 before Bronze runs.
+   - *Trade-off:* Requires source systems to send a manifest; missing manifest holds that day back.
+4. **Size + MD5/`ETag` idempotency (vs. blind overwrite or size-only):**
+   - *Why:* Safe to re-run and catches same-size content edits.
+   - *Trade-off / lesson:* Sequential `head_object` calls across 8,846 files take ~2+ hours over the internet. For bulk backfills, use parallel uploads (`aws s3 sync`, `ThreadPoolExecutor`, or one `list_objects_v2` call). Multipart uploads put `-` in S3 `ETag`, so plain MD5 applies to single-part uploads only.
+
+### Laptop (today) vs. real production (AWS)
+
+| Part | Laptop (today) | Real production (AWS) |
+|---|---|---|
+| **Who sends files** | Python script reads `data/raw/drops/` | Source systems push via SFTP / Transfer Family / API / scheduled agent into S3 Landing |
+| **Auth** | `adi-pipeline` CLI profile (`default` assumes role) | IAM role attached directly to the service (ECS / Lambda / Transfer Family) |
+| **Trigger** | Manual run (`upload_landing.py` / `aws s3 sync`) | Scheduled (EventBridge/Airflow) or event-driven (S3 trigger on `manifest.json`) |
+| **Tamper protection** | S3 versioning + no `s3:DeleteObject` | Same + S3 Object Lock (WORM) in strict GMP plants *(skip in dev)* |
+| **Failures** | Printed to terminal (`SKIP ...`) | CloudWatch Logs + email/Slack alarm + Dead Letter Queue (DLQ) |
+| **Cost control** | Noncurrent versions expire after 30 days | Lifecycle moves old CSVs (e.g. >90 days) to S3 Glacier for cheap long-term retention |
+
+### Planned Phase 6 upgrades (not built yet — thin slice first)
+- CloudWatch Logs + alarm on missing manifests / failed days
+- EventBridge or S3 event trigger on `manifest.json` to start Bronze automatically
+- S3 Glacier lifecycle rule for old Landing drops
+
+### Interview summary (2 sentences)
+> "My Landing layer stores immutable daily drops in S3 under date-prefixed paths, using a least-privilege IAM role and uploading `manifest.json` last as the completeness signal. Uploads are idempotent using size plus MD5/`ETag` checks—and for bulk backfills, I switch from sequential `head_object` calls to parallel sync."
+
+## 6. Bronze Layer Design & Trade-offs
+
+### Bronze Layer Checklist (for any future ETL project)
+1. **Least-privilege connection:** Connect to S3 using `adi-pipeline` (never default admin).
+2. **Manifest gate:** Only process a day if `manifest.json` exists in S3 Landing. Missing → log and skip that day.
+3. **Row count check:** After reading each CSV, compare `len(df)` against the expected count in `manifest.json`. Mismatch → log and skip that file.
+4. **Read raw as text:** Use `dtype=str, keep_default_na=False` so Bronze keeps **exact raw values** (no lost leading zeros, no silent `NaN` conversion). Cleaning belongs in Silver.
+5. **Add audit/lineage columns:** Tag every row with `drop_date`, `source_file`, and `ingested_at` (UTC timestamp).
+6. **Save as partitioned Parquet (idempotent path):** Write to `bronze/<system>/<table>/drop_date=<YYYY-MM-DD>/part.parquet` and skip partitions already built unless `overwrite=True`.
+
+### Key design decisions & trade-offs
+1. **Parquet (vs. keeping CSV in Bronze):**
+   - *Why:* Columnar format — much smaller, way faster to query, and preserves column names cleanly.
+   - *Trade-off:* Not human-readable in Notepad like CSV (you read it with pandas/DuckDB/pyarrow).
+2. **`dtype=str, keep_default_na=False` (vs. letting pandas infer types):**
+   - *Why:* Prevents silent data edits (`"00123"` → `123`, `"NA"`/`""` → `NaN`) and prevents schema crashes when a surprise `"-"` appears months later.
+   - *Trade-off:* Silver must explicitly cast every column to its real type (number, datetime, etc.).
+3. **Partitioning by `drop_date=YYYY-MM-DD/` (vs. one giant Parquet file):**
+   - *Why:* Allows DuckDB/pandas to read just 1 day or 1 month without scanning 2 years, and makes rerunning a single day safe and isolated.
+   - *Trade-off:* Many small files on disk (totally fine at 2-year / 731-day scale).
+4. **Scaling lesson — `list_objects_v2` + `ThreadPoolExecutor` (vs. sequential `head_object`):**
+   - *Why:* Listing existing keys once per prefix takes ~10 API calls instead of 8,846 `head_object` calls, and 10 worker threads run ~10x faster.
+   - *Trade-off:* Slightly more code, careful not to set too many threads and hit S3 rate limits or memory limits.
+
+## 7. Security: Running the Pipeline with Least Privilege
 - **Never run ETL with the `default` admin user.**
 - Locally, we configured an AWS CLI profile **`adi-pipeline`** in `~/.aws/config`:
   - `source_profile = default` (proves who you are)
