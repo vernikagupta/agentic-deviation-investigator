@@ -1,0 +1,121 @@
+# ETL Pipeline (`src/pipeline`)
+
+This package implements the Medallion ETL pipeline for GMP manufacturing data:
+
+```text
+Local Drops ──► Landing (raw S3) ──► Bronze (typed-as-text Parquet) ──► Silver (clean, deduplicated) ──► Gold (cross-system joins, planned)
+```
+
+For full architectural rationale, see [`docs/LANDING_DESIGN.md`](../../docs/LANDING_DESIGN.md), [`docs/BRONZE_DESIGN.md`](../../docs/BRONZE_DESIGN.md), and [`docs/SILVER_DESIGN.md`](../../docs/SILVER_DESIGN.md).
+
+---
+
+## 1. Landing Layer — `upload_landing.py` & `resolve_conflict.py`
+
+### What It Does
+**Promise:** *Every file a source system delivers is stored in S3 exactly as received, and nothing in Landing is ever overwritten or deleted.*
+
+1. Connects to S3 using the least-privilege `adi-pipeline` IAM profile (`make_s3_client()`).
+2. Bulk-lists existing S3 metadata once (`list_existing_metadata()`) via `list_objects_v2` to avoid thousands of slow `head_object` calls.
+3. Runs a freshness check (`check_silent_systems()`) against `EXPECTED_DAILY_SYSTEMS` (`autoclave`, `environment`, `historian`, `line`, `mes`).
+4. Uploads each `(drop_date, system)` folder in parallel (`ThreadPoolExecutor`, 10 workers), uploading CSVs first and `manifest.json` **last**.
+5. Writes a permanent JSON run receipt to `landing/_runs/<UTC>.json` (`write_run_record()`).
+
+### Edge Cases Covered & How
+
+| Edge Case | Why It Causes an Issue | How We Handle It |
+|---|---|---|
+| **Identical re-send / pipeline re-run** | Re-uploading wastes bandwidth or triggers duplicate downstream processing. | `check_existing_file()` compares `size` and `ETag`/MD5 (`compute_md5()`). Exact match → **skip upload** (idempotent). |
+| **Same filename, different content** | Overwriting silently destroys the original audit evidence; even with S3 Versioning, Bronze would silently read the unverified new file. | **Never overwrite.** `write_conflict()` saves the new file to `landing/conflicts/<date>/<system>/<stem>__<UTC>__<md5[:8]><ext>` + `.conflict.json` sidecar (`status="pending"`), and **holds `manifest.json`** so Bronze waits. `find_existing_conflict()` prevents duplicate conflict copies on re-runs. |
+| **Conflict resolution (human decision)** | Approved corrections must reach Bronze without overwriting original v1 evidence; rejected files must remain as audit proof. | `resolve_conflict.py` (`resolve_conflict()`): **approved** → promotes to `landing/drops/<date>/v<N>/<system>/` with a `v<N>/manifest.json` (`next_version_number()`); **denied** → stays in `landing/conflicts/` with `status="denied"`, reviewer, timestamp, and reason. |
+| **Missing `manifest.json` or missing listed file** | Processing a half-delivered system makes missing batches look like "zero production" downstream. | `upload_system_drop()` verifies `manifest.json` and every listed file exist locally before uploading; if anything is missing, skips that system (`skipped_missing_manifest` / `skipped_missing_files`). |
+| **Network drop mid-run (partial system)** | If 3 of 5 CSVs upload before a crash, Bronze must not read a partial day. | CSVs always upload **before** `manifest.json`. Without `manifest.json` in S3, Bronze ignores that system. Re-running skips the 3 uploaded files (idempotent) and finishes the rest. |
+| **Silent system outage** | Looping only over folders that exist misses a multi-day outage (zero folders = zero warnings). | `check_silent_systems()` checks every date folder against `EXPECTED_DAILY_SYSTEMS` (ignoring sparse event systems `qc`, `qms`, `cmms`, `erp`), logs `WARNING`, and records in `landing/_runs/`. |
+| **Late drop / out-of-order days** | Storing Dec 25's late drop under Dec 28 corrupts date partitions. | `drop_date` always stays the **data's date** (`2026-12-25`). On daily runs (`is_backfill=False`), `delay_days > 1` logs `LATE DROP` and still uploads. |
+| **Extra (unmanifested), 0-byte, or duplicate-content files** | Dropping files at ingestion loses audit evidence; deduplicating hides source bugs. | **Keep everything in Landing + log `WARNING`**: unmanifested files and 0-byte files are uploaded; `seen_md5` catches identical content under different filenames within a `(date, system)` and keeps both. |
+| **One bad system vs. fatal AWS error** | One corrupt `manifest.json` shouldn't halt 8 healthy systems; `AccessDenied` shouldn't spam 4,800 errors. | Per-system exceptions are caught and recorded in `problem_systems` while other systems continue. `FATAL_S3_ERROR_CODES` (`NoSuchBucket`, `AccessDenied`, `InvalidAccessKeyId`, `ExpiredToken`) fail fast and raise immediately. |
+
+---
+
+## 2. Bronze Layer — `build_bronze.py`
+
+### What It Does
+**Promise:** *Convert every complete, structurally valid Landing CSV once into partitioned Parquet, keeping all values as raw text and adding audit lineage.*
+
+1. Lists Landing manifests and existing Bronze partitions in S3 (skips already-built partitions).
+2. Reads each CSV with `dtype=str` and `keep_default_na=False` so raw values are untouched (`"-"` stays `"-"`, `"007"` stays `"007"`).
+3. Validates manifest metadata (`drop_date`, `system`) and compares `len(df)` against expected row count in `manifest.json`.
+4. Adds lineage columns (`drop_date`, `version`, `source_file`, `ingested_at`) and writes Parquet in parallel (`ThreadPoolExecutor`, 10 workers):
+   - `v1`: `bronze/<system>/<table>/drop_date=<date>/part.parquet`
+   - `v2+`: `bronze/<system>/<table>/drop_date=<date>/version=<N>/part.parquet`
+5. Writes a permanent run receipt to `bronze/_runs/<UTC>.json`.
+
+### Edge Cases Covered & How
+
+| Edge Case | Why It Causes an Issue | How We Handle It |
+|---|---|---|
+| **Silent type coercion / NaN conversion** | Pandas turns `"007"` into `7` and `"-"` or `"NA"` into `NaN`, losing raw source representation. | Always read with `dtype=str` and `keep_default_na=False`. Type parsing belongs in Silver. |
+| **Truncated export / row-count mismatch** | A half-written CSV from a crashed source export creates wrong aggregates downstream. | Compare `len(df)` to `manifest["files"][filename]`. Mismatch → quarantine CSV + `.quarantine.json` sidecar under `bronze/quarantine/<date>/<system>/`. |
+| **Corrupt / unparseable CSV or bad manifest** | One broken file must not crash the entire daily run. | Each file is wrapped in `try/except`; bad files/manifests are quarantined with the exact error reason while all other files continue. |
+| **Approved v2+ corrections** | Overwriting `v1` breaks auditability; global `overwrite=True` risks wiping 2 years of data. | No global overwrite flag. Corrections land as `v2+` and write to `drop_date=<date>/version=<N>/part.parquet`, leaving `v1` intact. |
+| **Re-runs & crash recovery** | Re-running should not duplicate rows or re-process finished days. | Fixed partition key per `(system, table, drop_date, version)`. Existing partitions are skipped; crashed runs resume cleanly on restart. |
+| **Fatal AWS / auth errors** | `AccessDenied` or `NoSuchBucket` would otherwise quarantine thousands of files. | `FATAL_S3_ERROR_CODES` stops the run immediately and logs `CRITICAL`. |
+
+---
+
+## 3. Silver Layer — `silver_assembly_summary.py`
+
+### What It Does
+**Promise:** *Turn raw Bronze text into one clean, typed, deduplicated table per source table across all days, with zero silent row drops.*
+
+Currently implemented for `historian_assembly_summary` (`docs/SILVER_DESIGN.md` §12.1):
+1. Detects header schema (`V1_COLUMNS` pre-Oct 2025 vs. `V2_COLUMNS` post-Oct 2025) and maps to one canonical schema.
+2. Parses `cycle_start_utc` / `cycle_end_utc` to UTC, strips units (e.g., `"85 s"` → `85.0`), converts `"-"` / `""` to missing, and casts numeric columns.
+3. Maps 4 raw cart spellings (`A1`, `FITC_A1`, `FITC-A1`, `Cart A1`) to canonical `equipment_id` via `data/reference/equipment_master.csv`.
+4. Quarantines junk/invalid rows with explicit reasons and deduplicates on `(equipment_id, cycle_start_utc)`.
+5. Verifies full row-count reconciliation (`rows_read == rows_kept + rows_merged_dupes + rows_quarantined`).
+
+### Edge Cases Covered & How
+
+| Edge Case | Why It Causes an Issue | How We Handle It |
+|---|---|---|
+| **Schema evolution (v1 vs. v2 historian upgrade)** | Post-Oct 2025 files renamed columns and split `FIT_Cycle_Window` into separate UTC columns. | Matches against `V1_COLUMNS` or `V2_COLUMNS` and normalizes to one canonical schema. **Unknown columns raise `ValueError`** (hold file, never guess). |
+| **Inconsistent equipment naming** | Same cart written 4 ways (`A1`, `FITC_A1`, `FITC-A1`, `Cart A1`) creates fake duplicates on group-by. | Canonicalize via `equipment_master.csv` **before** building the deduplication key. Unknown equipment → quarantined as `"unknown equipment"`. |
+| **Junk / empty assembly rows** | Historian logs 0-attempt, 12-minute empty rows that skew assembly counts. | Rows with `attempts == 0` and all results empty are quarantined as `"empty assembly row"`. |
+| **Unparseable timestamps** | Bad date strings break time-window joins in Gold. | Quarantined with reason `"cannot parse timestamp"`. |
+| **Missing Pre-IT flow with `attempts >= 1`** | Looks like a failed/zero reading if unmarked. | Row is kept and explicitly flagged with `preit_flow_not_recorded`. |
+| **Duplicates & late/v2 corrections** | Resends or `v2` corrections create duplicate assemblies. | Upsert/deduplicate on `(equipment_id, cycle_start_utc)` using winner rule: highest `version` → latest `drop_date`. |
+| **Silent row loss** | A filter bug could quietly drop valid data. | Reconciliation assertion checks `rows_read == rows_kept + rows_merged_dupes + rows_quarantined`. |
+
+---
+
+## 4. S3 Folder Layout Summary
+
+```text
+landing/
+  drops/<YYYY-MM-DD>/<system>/<file>.csv        # v1 immutable raw files + manifest.json (uploaded last)
+  drops/<YYYY-MM-DD>/v<N>/<system>/...          # approved v2+ corrections
+  conflicts/<YYYY-MM-DD>/<system>/              # <stem>__<UTC>__<md5[:8]><ext> + .conflict.json
+  _runs/<UTC>.json                              # permanent Landing run receipts
+
+bronze/
+  <system>/<table>/drop_date=<YYYY-MM-DD>/part.parquet
+  <system>/<table>/drop_date=<YYYY-MM-DD>/version=<N>/part.parquet
+  quarantine/<YYYY-MM-DD>/<system>/             # mismatched/corrupt files + .quarantine.json
+  _runs/<UTC>.json                              # permanent Bronze run receipts
+```
+
+---
+
+## 5. Running & Testing
+
+```bash
+# Run all pipeline unit tests
+pytest tests/test_upload_landing.py tests/test_resolve_conflict.py tests/test_build_bronze.py tests/test_silver_assembly_summary.py
+
+# Run Landing upload (uses AWS_PROFILE="adi-pipeline")
+python -m src.pipeline.upload_landing
+
+# Run Bronze build
+python -m src.pipeline.build_bronze
+```
