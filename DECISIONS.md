@@ -125,12 +125,12 @@ One entry per major decision: what we chose, what else we considered, why.
   conflicts should be rare. Full landing design: `docs/LANDING_DESIGN.md`.
 
 
-## D-015 One manifest per source system per day (planned change)
+## D-015 One manifest per source system per day (implemented)
 - **Chosen:** move from one combined `manifest.json` per day to one manifest per system per day, e.g.
   `landing/drops/<date>/mes/manifest.json`. Landing checks completeness per system, and bronze processes each
-  system as soon as its manifest lands (event trigger in production). **Status: planned**, not built. Done
-  after the thin slice works, or the next time landing is changed (needs changes in `datagen`, landing and
-  bronze).
+  system as soon as its manifest lands (event trigger in production). **Status: implemented** in
+  `datagen/export.py`, `tests/test_datagen.py`, `src/pipeline/upload_landing.py`, and
+  `src/pipeline/build_bronze.py` (all 15 datagen tests pass).
 - **Considered:** keep the combined daily manifest (today's simplification from the data generator).
 - **Why:** each source system delivers on its own schedule. With a combined manifest, one late system (for
   example the historian outage on line A) holds the whole day for all 9 systems. Per-system manifests let the

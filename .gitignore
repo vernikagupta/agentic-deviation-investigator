@@ -7,6 +7,9 @@ __pycache__/
 data/raw/
 data/eval/
 
+# pipeline runtime logs (CloudWatch captures stdout in production)
+logs/
+
 # Terraform: ignore generated files only, never the .tf code
 # (commit .terraform.lock.hcl: it pins the exact provider version)
 .terraform/

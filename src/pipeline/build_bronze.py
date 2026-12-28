@@ -2,11 +2,12 @@
 # WHY: Preserves exact raw values (no cleaning yet) in a fast, compact format with audit lineage columns
 #      so Silver can always be re-run cleanly and every row traces back to its exact daily drop.
 #
-# FLOW (Bronze Layer Checklist):
+# FLOW (Bronze Layer Checklist — per source system):
 # 1. Least-privilege connection: Connect to S3 using the limited adi-pipeline profile (never admin).
-# 2. Manifest gate: For a drop_date, check manifest.json exists in S3 Landing. Missing -> log & skip.
-# 3. Row count check: Read each CSV from S3 and compare len(df) against the count in manifest.json.
-#    Mismatch -> log & skip that file (never silently load a broken file).
+# 2. Per-system manifest gate: For each (drop_date, system), check <drop_date>/<system>/manifest.json
+#    exists in S3 Landing. Missing -> log & skip ONLY that system (other systems still process!).
+# 3. Row count check: Read each CSV listed in that system's manifest and compare len(df) against the
+#    expected count. Mismatch -> log & skip that file (never silently load a broken file).
 # 4. Read raw as text: Load every column with dtype=str and keep_default_na=False so Bronze keeps
 #    EXACT raw values (e.g. "-" stays "-", leading zeros are kept). Type conversion belongs in Silver.
 # 5. Add audit/lineage columns: Tag every row with drop_date, source_file, and ingested_at (UTC).
@@ -68,37 +69,46 @@ def list_existing_keys(s3_client, bucket, prefix):
     return keys
 
 
-# WHAT: Convert one day's verified Landing CSVs into Bronze Parquet files in S3.
-# WHY: Keeps Bronze faithful to raw data while adding audit metadata and fast columnar storage.
-def build_bronze_for_drop(
+# WHAT: Convert one source system's verified Landing CSVs for one day into Bronze Parquet files.
+# WHY: Per-system gating means a late or broken historian drop never blocks mes, autoclave, etc.
+def build_bronze_for_system(
     drop_date,
+    system,
     s3_client,
     bucket=BUCKET_NAME,
     overwrite=False,
     existing_landing_keys=None,
     existing_bronze_keys=None,
 ):
-    manifest_key = f"{LANDING_PREFIX}/{drop_date}/manifest.json"
+    manifest_key = f"{LANDING_PREFIX}/{drop_date}/{system}/manifest.json"
 
-    # Step 2: Manifest gate — do not touch this day unless manifest.json exists in S3 Landing
+    # Step 2: Manifest gate — do not touch this system's day unless its manifest.json exists in S3 Landing
     if existing_landing_keys is not None:
         has_manifest = manifest_key in existing_landing_keys
     else:
         has_manifest = s3_key_exists(s3_client, bucket, manifest_key)
 
     if not has_manifest:
-        print(f"SKIP {drop_date}: missing manifest.json in S3 Landing")
-        return {"status": "skipped_missing_manifest", "written": 0, "skipped": 0, "failed": 0}
+        print(f"SKIP {drop_date}/{system}: missing manifest.json in S3 Landing")
+        return {
+            "drop_date": drop_date,
+            "system": system,
+            "status": "skipped_missing_manifest",
+            "written": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
 
     manifest_obj = s3_client.get_object(Bucket=bucket, Key=manifest_key)
     manifest = json.loads(manifest_obj["Body"].read().decode("utf-8"))
-    expected_files = manifest["files"]  # dict: {"mes/batches.csv": 3, ...}
+    expected_files = manifest["files"]  # dict: {"batches.csv": 3, ...}
 
     written_count = 0
     skipped_count = 0
     failed_count = 0
 
-    for rel_path, expected_rows in expected_files.items():
+    for filename, expected_rows in expected_files.items():
+        rel_path = f"{system}/{filename}"
         bronze_key = make_bronze_key(rel_path, drop_date)
 
         # Idempotency check: skip if this Parquet partition already exists
@@ -120,7 +130,7 @@ def build_bronze_for_drop(
         # Step 4: Read EVERYTHING as raw text — no silent type guessing or NA conversion
         df = pd.read_csv(io.BytesIO(csv_bytes), dtype=str, keep_default_na=False)
 
-        # Step 3: Row count check against manifest.json
+        # Step 3: Row count check against this system's manifest.json
         actual_rows = len(df)
         if actual_rows != expected_rows:
             print(
@@ -149,6 +159,7 @@ def build_bronze_for_drop(
 
     return {
         "drop_date": drop_date,
+        "system": system,
         "status": "ok" if failed_count == 0 else "partial_failure",
         "written": written_count,
         "skipped": skipped_count,
@@ -156,77 +167,81 @@ def build_bronze_for_drop(
     }
 
 
-# WHAT: Build Bronze Parquet files for ALL daily drops found in S3 Landing using parallel workers.
-# WHY: Bulk listing + ThreadPoolExecutor avoids 8,846 slow sequential head_object calls.
+# WHAT: Build Bronze Parquet files for ALL (drop_date, system) pairs that have a manifest in S3 Landing.
+# WHY: Bulk listing + ThreadPoolExecutor avoids thousands of slow sequential head_object calls,
+#      and per-system manifests isolate failures to one system instead of blocking the whole day.
 def build_all_bronze(s3_client, bucket=BUCKET_NAME, overwrite=False, max_workers=10):
     print("Listing existing S3 keys in Landing and Bronze...")
     landing_keys = list_existing_keys(s3_client, bucket, f"{LANDING_PREFIX}/")
     bronze_keys = list_existing_keys(s3_client, bucket, f"{BRONZE_PREFIX}/")
 
-    # Extract every unique drop_date that has a manifest.json in S3 Landing
-    drop_dates = []
+    # Extract every unique (drop_date, system) pair that has its own manifest.json in S3 Landing
+    pairs = []
     for key in landing_keys:
-        if key.endswith("/manifest.json"):
-            # key looks like "landing/drops/2024-10-01/manifest.json"
-            drop_date = key.split("/")[2]
-            drop_dates.append(drop_date)
-    drop_dates = sorted(drop_dates)
+        parts = key.split("/")
+        # key looks like "landing/drops/2024-10-01/historian/manifest.json" (5 parts)
+        if len(parts) == 5 and parts[4] == "manifest.json":
+            drop_date = parts[2]
+            system = parts[3]
+            pairs.append((drop_date, system))
+    pairs = sorted(pairs)
 
     print(
-        f"Found {len(drop_dates)} drops with manifest.json in Landing "
+        f"Found {len(pairs)} (day, system) manifests in Landing "
         f"({len(bronze_keys)} existing Bronze files)"
     )
 
     total_written = 0
     total_skipped = 0
     total_failed = 0
-    problem_days = []
-    done_days = 0
+    problem_pairs = []
+    done_pairs = 0
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = []
-        for drop_date in drop_dates:
+        for drop_date, system in pairs:
             future = executor.submit(
-                build_bronze_for_drop,
+                build_bronze_for_system,
                 drop_date,
+                system,
                 s3_client,
                 bucket=bucket,
                 overwrite=overwrite,
                 existing_landing_keys=landing_keys,
                 existing_bronze_keys=bronze_keys,
             )
-            futures.append((drop_date, future))
+            futures.append(((drop_date, system), future))
 
-        for drop_date, future in futures:
+        for (drop_date, system), future in futures:
             result = future.result()
             total_written += result["written"]
             total_skipped += result["skipped"]
             total_failed += result["failed"]
-            done_days += 1
+            done_pairs += 1
 
             if result["status"] != "ok":
-                problem_days.append((drop_date, result["status"], result["failed"]))
+                problem_pairs.append((drop_date, system, result["status"], result["failed"]))
 
-            if done_days % 50 == 0 or done_days == len(drop_dates):
+            if done_pairs % 250 == 0 or done_pairs == len(pairs):
                 print(
-                    f"Progress: {done_days}/{len(drop_dates)} days "
+                    f"Progress: {done_pairs}/{len(pairs)} system-drops "
                     f"(written={total_written}, skipped={total_skipped}, failed={total_failed})"
                 )
 
     print("\n=== BRONZE SUMMARY ===")
-    print(f"Days processed: {len(drop_dates)}")
-    print(f"Files written:  {total_written}")
-    print(f"Files skipped:  {total_skipped}")
-    print(f"Files failed:   {total_failed}")
-    for day, status, failed in problem_days:
-        print(f"  - {day}: {status} (failed={failed})")
+    print(f"System-drops processed: {len(pairs)}")
+    print(f"Files written:          {total_written}")
+    print(f"Files skipped:          {total_skipped}")
+    print(f"Files failed:           {total_failed}")
+    for day, system, status, failed in problem_pairs:
+        print(f"  - {day}/{system}: {status} (failed={failed})")
 
     return {
-        "days": len(drop_dates),
+        "system_drops": len(pairs),
         "written": total_written,
         "skipped": total_skipped,
         "failed": total_failed,
-        "problem_days": problem_days,
+        "problem_pairs": problem_pairs,
     }
 
 

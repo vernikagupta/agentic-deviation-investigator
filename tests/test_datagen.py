@@ -76,9 +76,15 @@ def slope(df: pd.DataFrame, cart: str, lo, hi, col: str = "pup"):
 def test_daily_drops_and_manifests(data):
     drops = sorted((data / "raw/drops").iterdir())
     assert len(drops) >= C.DAYS
-    m = json.loads((drops[200] / "manifest.json").read_text())
-    for rel, n in m["files"].items():
-        assert len(pd.read_csv(drops[200] / rel)) == n
+    # Each source system folder carries its own manifest.json listing only its own files.
+    systems = sorted(p for p in drops[200].iterdir() if p.is_dir())
+    assert len(systems) > 0
+    for sys_dir in systems:
+        m = json.loads((sys_dir / "manifest.json").read_text())
+        assert m["drop_date"] == drops[200].name
+        assert m["system"] == sys_dir.name
+        for filename, n in m["files"].items():
+            assert len(pd.read_csv(sys_dir / filename)) == n
 
 
 def test_upserts_present(data):
