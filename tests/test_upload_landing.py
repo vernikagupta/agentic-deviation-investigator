@@ -16,7 +16,7 @@ from pathlib import Path
 
 from botocore.exceptions import ClientError
 
-from src.pipeline.upload_landing import upload_system_drop, write_run_record
+from src.pipeline.upload_landing import upload_all_drops, upload_system_drop, write_run_record
 
 
 class FakeS3Client:
@@ -46,6 +46,24 @@ class FakeS3Client:
         obj = self.objects[Key]
         return {"ContentLength": obj["size"], "ETag": obj["etag"]}
 
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys=1000):
+        contents = [{"Key": k} for k in self.objects if k.startswith(Prefix)][:MaxKeys]
+        return {"Contents": contents, "KeyCount": len(contents)}
+
+    def get_paginator(self, name):
+        s3 = self
+
+        class FakePaginator:
+            def paginate(self, Bucket, Prefix):
+                contents = [
+                    {"Key": k, "Size": v["size"], "ETag": v["etag"]}
+                    for k, v in s3.objects.items()
+                    if k.startswith(Prefix)
+                ]
+                return [{"Contents": contents}]
+
+        return FakePaginator()
+
 
 def _write_sample_drop(tmp_path, csv_text):
     sys_dir = tmp_path / "2024-10-01" / "mes"
@@ -64,16 +82,16 @@ def test_first_upload_and_idempotent_retry(tmp_path):
     _write_sample_drop(tmp_path, "batch_id,status\nB001,OPEN\n")
 
     # 1st run: uploads CSV first, manifest.json LAST
-    first = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
-    assert first == {"status": "ok", "uploaded": 2, "skipped": 0, "conflicts": 0}
+    first = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path, is_backfill=True)
+    assert first == {"status": "ok", "uploaded": 2, "skipped": 0, "conflicts": 0, "delay_days": None}
     assert s3.upload_order == [
         "landing/drops/2024-10-01/mes/batches.csv",
         "landing/drops/2024-10-01/mes/manifest.json",
     ]
 
     # 2nd run with exact same content: skips both files
-    second = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
-    assert second == {"status": "ok", "uploaded": 0, "skipped": 2, "conflicts": 0}
+    second = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path, is_backfill=True)
+    assert second == {"status": "ok", "uploaded": 0, "skipped": 2, "conflicts": 0, "delay_days": None}
 
 
 def test_same_size_content_change_goes_to_conflicts(tmp_path):
@@ -145,9 +163,9 @@ def test_empty_file_is_kept_in_landing(tmp_path):
     s3 = FakeS3Client()
     _write_sample_drop(tmp_path, "")  # 0-byte empty file
 
-    result = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+    result = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path, is_backfill=True)
 
-    assert result == {"status": "ok", "uploaded": 2, "skipped": 0, "conflicts": 0}
+    assert result == {"status": "ok", "uploaded": 2, "skipped": 0, "conflicts": 0, "delay_days": None}
     orig_key = "landing/drops/2024-10-01/mes/batches.csv"
     assert orig_key in s3.objects
     assert s3.objects[orig_key]["size"] == 0
@@ -163,10 +181,10 @@ def test_unmanifested_extra_file_and_duplicate_content_kept(tmp_path, caplog):
     extra_path.write_text(csv_text, encoding="utf-8", newline="\n")
 
     with caplog.at_level("WARNING", logger="landing_uploader"):
-        result = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+        result = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path, is_backfill=True)
 
     # All 3 files (batches.csv, batches_copy.csv, manifest.json) are kept in Landing
-    assert result == {"status": "ok", "uploaded": 3, "skipped": 0, "conflicts": 0}
+    assert result == {"status": "ok", "uploaded": 3, "skipped": 0, "conflicts": 0, "delay_days": None}
     assert "landing/drops/2024-10-01/mes/batches.csv" in s3.objects
     assert "landing/drops/2024-10-01/mes/batches_copy.csv" in s3.objects
     assert "UNMANIFESTED FILE 2024-10-01/mes/batches_copy.csv" in caplog.text
@@ -196,3 +214,97 @@ def test_write_run_record():
         {"drop_date": "2024-10-01", "system": "mes", "reason": "conflict"}
     ]
     assert "run_time_utc" in saved
+
+
+def test_repeated_run_does_not_duplicate_same_conflict(tmp_path):
+    s3 = FakeS3Client()
+    _write_sample_drop(tmp_path, "batch_id,status\nB001,OPEN\n")
+    upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+
+    # Same conflicting file arrives twice on repeated runs
+    _write_sample_drop(tmp_path, "batch_id,status\nB002,OPEN\n")
+    first_conflict = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+    second_conflict = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+
+    assert first_conflict["status"] == "conflict"
+    assert second_conflict["status"] == "conflict"
+
+    conflict_csvs = [
+        k for k in s3.objects
+        if k.startswith("landing/conflicts/2024-10-01/mes/batches__") and k.endswith(".csv")
+    ]
+    assert len(conflict_csvs) == 1  # NO duplicate conflict copy written!
+
+    # A truly DIFFERENT 3rd version (new MD5) MUST still be saved separately
+    _write_sample_drop(tmp_path, "batch_id,status\nB003,OPEN\n")
+    third_conflict = upload_system_drop("2024-10-01", "mes", s3, bucket="test-bucket", drops_dir=tmp_path)
+    assert third_conflict["status"] == "conflict"
+
+    conflict_csvs = [
+        k for k in s3.objects
+        if k.startswith("landing/conflicts/2024-10-01/mes/batches__") and k.endswith(".csv")
+    ]
+    assert len(conflict_csvs) == 2  # Both unique conflicting versions preserved!
+
+
+def test_one_failing_system_does_not_stop_others(tmp_path):
+    s3 = FakeS3Client()
+
+    # Good system: mes
+    _write_sample_drop(tmp_path, "batch_id,status\nB001,OPEN\n")
+
+    # Broken system: historian has corrupted manifest.json (invalid JSON)
+    bad_dir = tmp_path / "2024-10-01" / "historian"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "manifest.json").write_text("{not valid json", encoding="utf-8")
+
+    summary = upload_all_drops(s3, bucket="test-bucket", drops_dir=tmp_path, max_workers=2)
+
+    # mes MUST still upload cleanly even though historian crashed
+    assert "landing/drops/2024-10-01/mes/batches.csv" in s3.objects
+    assert "landing/drops/2024-10-01/mes/manifest.json" in s3.objects
+    assert summary["uploaded"] == 2
+    assert len(summary["problem_systems"]) == 1
+    assert summary["problem_systems"][0][1] == "historian"
+    assert summary["problem_systems"][0][2].startswith("error: JSONDecodeError")
+    # Run record MUST still be saved
+    assert any(k.startswith("landing/_runs/") for k in s3.objects)
+
+
+def test_freshness_check_logs_silent_daily_systems(tmp_path, caplog):
+    s3 = FakeS3Client()
+    # Only mes sends a drop on 2024-10-01; autoclave, environment, historian, line are silent
+    _write_sample_drop(tmp_path, "batch_id,status\nB001,OPEN\n")
+
+    with caplog.at_level("WARNING", logger="landing_uploader"):
+        summary = upload_all_drops(s3, bucket="test-bucket", drops_dir=tmp_path, max_workers=2)
+
+    silent_names = [sys_name for _, sys_name in summary["silent_systems"]]
+    assert silent_names == ["autoclave", "environment", "historian", "line"]
+    assert "SILENT SYSTEM 2024-10-01/historian" in caplog.text
+
+    run_keys = [k for k in s3.objects if k.startswith("landing/_runs/")]
+    run_record = json.loads(s3.objects[run_keys[0]]["body"].decode("utf-8"))
+    assert len(run_record["silent_systems"]) == 4
+
+
+def test_late_drop_logs_warning(tmp_path, caplog):
+    from datetime import date
+
+    s3 = FakeS3Client()
+    _write_sample_drop(tmp_path, "batch_id,status\nB001,OPEN\n")
+
+    # Drop is 2024-10-01, received on 2024-10-05 -> 4 days late
+    with caplog.at_level("WARNING", logger="landing_uploader"):
+        result = upload_system_drop(
+            "2024-10-01",
+            "mes",
+            s3,
+            bucket="test-bucket",
+            drops_dir=tmp_path,
+            received_date=date(2024, 10, 5),
+        )
+
+    assert result["status"] == "ok"
+    assert result["delay_days"] == 4
+    assert "LATE DROP 2024-10-01/mes (4 days late)" in caplog.text

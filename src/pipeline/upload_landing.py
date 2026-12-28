@@ -4,25 +4,33 @@
 # FLOW (Landing Layer Checklist — per source system):
 # 1. Least-privilege connection: Connect to S3 using a limited IAM role/profile (like adi-pipeline),
 #    never your admin user.
-# 2. Per-system manifest check: Confirm each system folder's manifest.json (packing slip) exists.
-#    If one system's manifest is missing -> log it and skip ONLY that system (other systems proceed!).
-# 3. Completeness check: Confirm every file listed in that system's manifest.json exists locally
-#    BEFORE uploading anything for that system (no half-uploaded system deliveries).
+# 2. Freshness & late-drop checks:
+#    - check_silent_systems(): warn if any expected daily system (autoclave, environment, historian,
+#      line, mes) sent NO drop for a date (skips sparse event-driven systems: qc, qms, cmms, erp).
+#    - On daily runs (is_backfill=False), warn if a drop arrives >1 day after its drop_date.
+# 3. Per-system manifest & completeness check: Confirm each system folder's manifest.json exists and
+#    every listed file is present locally BEFORE uploading for that system.
 # 4. Never reject anything at Landing (keep everything for audit):
 #    - Extra files NOT listed in manifest.json -> still upload to Landing + log WARNING (Bronze ignores them).
 #    - 0-byte empty files -> still upload to Landing + log WARNING.
 #    - Duplicate content (same MD5, different filename in same system/day) -> keep both + log WARNING.
-# 5. Idempotency + conflict check: Before uploading a file, check if it's already in S3:
+# 5. Idempotency + conflict routing (D-014): Before uploading a file, check S3:
 #    - Not in S3 -> upload to landing/drops/<date>/<system>/<file>.
 #    - Same size AND same hash (MD5/ETag) -> skip (idempotent!).
-#    - Different size OR different hash -> NEVER overwrite original! Route the new file to
-#      landing/conflicts/<date>/<system>/<file> + a <file>.conflict.json sidecar record, log a
-#      WARNING, and skip updating that system's manifest.json until an engineer resolves it.
+#    - Different size OR different hash -> NEVER overwrite original! Check find_existing_conflict()
+#      first so repeated runs do NOT create duplicate conflict copies; otherwise save to
+#      landing/conflicts/<date>/<system>/<stem>__<UTC>__<md5[:8]>.<ext> + .conflict.json sidecar
+#      (status="pending"), log WARNING, and hold that system's manifest.json until reviewed.
 # 6. Immutable path + manifest last: Upload each system's CSVs first and its manifest.json LAST
 #    (so downstream Bronze only sees it once every CSV for that system is safely in S3).
-# 7. Structured logging & error handling: Log progress, skips, conflicts, and summaries via Python's
-#    logging module (stdout -> CloudWatch Logs in AWS, plus logs/landing.log locally). Never swallow
-#    real AWS errors (only treat 404/NoSuchKey as "not uploaded yet").
+# 7. Failure isolation vs. fail-fast:
+#    - One system crashing (bad JSON, missing file, etc.) -> log error, record in problem_systems,
+#      and keep ALL other systems running.
+#    - Fatal infra/auth errors (NoSuchBucket, AccessDenied, ExpiredToken, InvalidAccessKeyId) ->
+#      log CRITICAL and stop the whole run immediately.
+# 8. Structured logging & permanent run receipt:
+#    - Python logging writes to stdout (CloudWatch in AWS) + logs/landing.log locally.
+#    - write_run_record() saves a permanent JSON audit receipt to landing/_runs/<UTC>.json.
 
 from concurrent.futures import ThreadPoolExecutor  # WHY: upload multiple (day, system) drops in parallel (much faster)
 from datetime import datetime, timezone  # WHY: records exact UTC timestamp in conflict.json
@@ -150,6 +158,22 @@ def check_existing_file(s3_client, bucket, s3_key, local_size, local_md5, existi
     return {"status": "match"}
 
 
+# WHAT: Check if this exact conflicting content (same stem + same md5[:8]) is already in landing/conflicts/.
+# WHY: Makes conflict routing idempotent — running Landing 5 times before review won't create 5 copies
+#      of the exact same conflict file, while a genuinely different 3rd version (new MD5) still saves!
+def find_existing_conflict(s3_client, bucket, drop_date, system, filename, local_md5):
+    file_path = Path(filename)
+    md5_short = local_md5[:8]
+    prefix = f"{CONFLICTS_PREFIX}/{drop_date}/{system}/{file_path.stem}__"
+    suffix = f"__{md5_short}{file_path.suffix}"
+
+    resp = s3_client.list_objects_v2(Bucket=bucket, Prefix=prefix)
+    for obj in resp.get("Contents", []):
+        if obj["Key"].endswith(suffix):
+            return obj["Key"]
+    return None
+
+
 # WHAT: Save a conflicting file + its .conflict.json audit note to landing/conflicts/<date>/<system>/.
 # WHY: Preserves the original in landing/drops/ untouched while giving engineers a clear review queue.
 def write_conflict(
@@ -164,6 +188,19 @@ def write_conflict(
     original_key,
     check_result,
 ):
+    # Idempotency check: if this exact conflict (same filename + MD5) is already recorded, skip re-writing it
+    existing_conflict_key = find_existing_conflict(s3_client, bucket, drop_date, system, filename, local_md5)
+    if existing_conflict_key is not None:
+        logger.info(
+            "CONFLICT ALREADY RECORDED %s/%s/%s (md5=%s) -> %s — skipping duplicate copy",
+            drop_date,
+            system,
+            filename,
+            local_md5[:8],
+            existing_conflict_key,
+        )
+        return existing_conflict_key
+
     # Build a unique filename per D-014 so a 3rd conflicting version can never overwrite the 2nd
     received_at = datetime.now(timezone.utc)
     received_stamp = received_at.strftime("%Y%m%dT%H%M%SZ")
@@ -221,9 +258,20 @@ def upload_system_drop(
     bucket=BUCKET_NAME,
     drops_dir=LOCAL_DROPS_DIR,
     existing_metadata=None,
+    is_backfill=False,
+    received_date=None,
 ):
     system_folder = drops_dir / drop_date / system  # WHY: builds data/raw/drops/2024-10-01/historian safely
     manifest_path = system_folder / "manifest.json"
+
+    # Late-drop check: compare drop_date against when we actually received it (skipped during bulk backfills)
+    delay_days = None
+    if not is_backfill:
+        today_utc = received_date or datetime.now(timezone.utc).date()
+        drop_dt = datetime.strptime(drop_date, "%Y-%m-%d").date()
+        delay_days = (today_utc - drop_dt).days
+        if delay_days > 1:
+            logger.warning("LATE DROP %s/%s (%d days late)", drop_date, system, delay_days)
 
     # Step 2: Check this system's manifest.json exists before touching any data file
     if not manifest_path.exists():
@@ -370,6 +418,7 @@ def upload_system_drop(
         "uploaded": uploaded_count,
         "skipped": skipped_count,
         "conflicts": conflict_count,
+        "delay_days": delay_days,
     }
 
 
@@ -409,6 +458,26 @@ def upload_drop(drop_date, s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_
     }
 
 
+# Systems expected to deliver every active day (sparse systems like qc/qms/cmms/erp only send on events)
+EXPECTED_DAILY_SYSTEMS = ["autoclave", "environment", "historian", "line", "mes"]
+
+# Infra/auth errors that affect ALL systems — fail fast instead of spamming 4,800 identical errors
+FATAL_S3_ERROR_CODES = ("NoSuchBucket", "AccessDenied", "InvalidAccessKeyId", "ExpiredToken")
+
+
+# WHAT: Find expected daily systems that sent NO folder on a given drop date.
+# WHY: Looping only over folders that exist misses silent outages (like a 3-day historian outage).
+def check_silent_systems(drops_dir, expected_systems=EXPECTED_DAILY_SYSTEMS):
+    silent = []
+    for drop_folder in sorted([p for p in drops_dir.iterdir() if p.is_dir()]):
+        present_systems = {p.name for p in drop_folder.iterdir() if p.is_dir()}
+        for system in expected_systems:
+            if system not in present_systems:
+                logger.warning("SILENT SYSTEM %s/%s — no drop received", drop_folder.name, system)
+                silent.append((drop_folder.name, system))
+    return silent
+
+
 # WHAT: Upload every (drop_date, system) folder in parallel using a 10-worker ThreadPoolExecutor.
 # WHY: Bulk listing + 10 parallel threads uploads thousands of small files in minutes instead of hours,
 #      while each worker still uploads its system's CSVs first and manifest.json LAST.
@@ -422,6 +491,9 @@ def upload_all_drops(s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_DIR, m
             pairs.append((drop_folder.name, sys_folder.name))
 
     logger.info("Found %d (day, system) folders locally (%d existing S3 files)", len(pairs), len(existing_metadata))
+
+    # Freshness check: catch expected daily systems that sent nothing at all
+    silent_systems = check_silent_systems(drops_dir)
 
     total_uploaded = 0
     total_skipped = 0
@@ -440,15 +512,32 @@ def upload_all_drops(s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_DIR, m
                 bucket=bucket,
                 drops_dir=drops_dir,
                 existing_metadata=existing_metadata,
+                is_backfill=True,
             )
             futures.append(((drop_date, system), future))
 
         for (drop_date, system), future in futures:
-            result = future.result()
+            done_pairs += 1
+            try:
+                result = future.result()
+            except ClientError as err:
+                code = err.response["Error"]["Code"]
+                if code in FATAL_S3_ERROR_CODES:
+                    # Bucket missing / permission denied affects ALL systems -> stop loudly right away
+                    logger.critical("FATAL S3 error (%s) on %s/%s — stopping whole run", code, drop_date, system)
+                    raise
+                logger.exception("FAILED %s/%s: %s", drop_date, system, err)
+                problem_systems.append((drop_date, system, f"error: {code}: {err}"))
+                continue
+            except Exception as err:
+                # Isolate failures: one crashing system must NEVER stop the other systems or skip the run record
+                logger.exception("FAILED %s/%s: %s", drop_date, system, err)
+                problem_systems.append((drop_date, system, f"error: {type(err).__name__}: {err}"))
+                continue
+
             total_uploaded += result["uploaded"]
             total_skipped += result["skipped"]
             total_conflicts += result["conflicts"]
-            done_pairs += 1
 
             if result["status"] != "ok":
                 problem_systems.append((drop_date, system, result["status"]))
@@ -468,6 +557,7 @@ def upload_all_drops(s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_DIR, m
     logger.info("Files uploaded:       %d", total_uploaded)
     logger.info("Files skipped:        %d", total_skipped)
     logger.info("Conflicts routed:     %d", total_conflicts)
+    logger.info("Silent daily systems: %d", len(silent_systems))
     logger.info("Problem systems:      %d", len(problem_systems))
     for day, system, reason in problem_systems:
         logger.warning("  - %s/%s: %s", day, system, reason)
@@ -477,6 +567,7 @@ def upload_all_drops(s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_DIR, m
         "uploaded": total_uploaded,
         "skipped": total_skipped,
         "conflicts": total_conflicts,
+        "silent_systems": silent_systems,
         "problem_systems": problem_systems,
     }
     write_run_record(s3_client, bucket, summary)
@@ -497,6 +588,10 @@ def write_run_record(s3_client, bucket, summary):
         "files_uploaded": summary["uploaded"],
         "files_skipped": summary["skipped"],
         "conflicts": summary["conflicts"],
+        "silent_systems": [
+            {"drop_date": day, "system": system}
+            for day, system in summary.get("silent_systems", [])
+        ],
         "problem_systems": [
             {"drop_date": day, "system": system, "reason": reason}
             for day, system, reason in summary["problem_systems"]
