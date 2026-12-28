@@ -121,18 +121,20 @@ The principle: **the system detects and holds, people decide, the decision is re
 | Manifest uploaded last | ✔ | — |
 | Identical re-send / re-runs | ✔ size + MD5 skip | — |
 | AWS errors other than "not found" | ✔ raised loudly | No alert |
-| Same name, different content | ✘ **overwrites the file** | Store under `conflicts/`, alert |
+| Same name, different content | ✔ stored under `conflicts/` with D-014 unique name + `.conflict.json` sidecar + `manifest.json` held | Alerting (CloudWatch) |
 | Row count vs manifest at landing | ✘ only checked later in bronze | Check at landing, hold the day |
-| File not in the manifest | ✘ **silently ignored, never uploaded** | Store it, log + alert |
-| Same content, different name | ✘ not detected | Compare MD5s within the day, log + alert |
+| File not in the manifest | ✔ uploaded to Landing, logs `WARNING` | Alerting (CloudWatch) |
+| Same content, different name | ✔ MD5 checked within system/day, both kept, logs `WARNING` | Alerting (CloudWatch) |
+| Empty (0-byte) file | ✔ kept in Landing, logs `WARNING` | Alerting (CloudWatch) |
+| Per-system manifest (D-015) | ✔ implemented in `datagen`, Landing, and Bronze | — |
+| Logging | ✔ Python `logging` (stdout → CloudWatch + `logs/landing.log`) | — |
 | Header check | ✘ none | Compare header line with expected header |
 | Nothing arrives (freshness) | ✘ only existing folders are looked at | Expected-days check per source + alert |
 | Late days | ✘ not recorded | Log arrival delay |
 | Network retries | partly (boto3 retries by default) | Alert after retries fail |
-| Run record | ✘ terminal output only | JSON run record in `landing/_runs/` |
+| Run record | ✔ JSON run record saved to `landing/_runs/<timestamp>.json` | — |
 
-Next coding steps, in order: conflicts → row counts and unexpected files → run record → freshness check
-→ alerts.
+Next coding steps, in order: row counts & header check at Landing → freshness check → alerts (CloudWatch).
 
 ## 8. Interview summary
 

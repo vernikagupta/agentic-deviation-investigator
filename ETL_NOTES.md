@@ -47,19 +47,25 @@ this project. Keep adding new sections as each layer is built.
   local:  data/raw/drops/YYYY-MM-DD/<system>/<file>.csv
   S3:     s3://agentic-deviation-investigator-dev-2026/landing/drops/YYYY-MM-DD/<system>/<file>.csv
   ```
-- **Daily manifest (`manifest.json`):** The packing slip for a day's delivery — lists every file
-  sent and its expected row count (e.g., `2024-10-01` has 8 CSVs).
-  - **Why:** Verifies the delivery arrived complete instead of guessing.
-  - **If missing:** Hold that day at Landing (do not move it to Bronze/Silver), log it, and keep
-    processing all other days.
+- **Per-system manifest (`<drop_date>/<system>/manifest.json`):** Each source system sends its own
+  packing slip — listing only **its** files and expected row counts (e.g., `historian/manifest.json`
+  lists `assembly_summary.csv` and `test_signals.csv`; `mes/manifest.json` lists `batches.csv`).
+  - **Why per-system instead of one shared file?** Real source systems are independent and never
+    coordinate. If `historian` is late or missing its manifest, `mes`, `autoclave`, and the other
+    systems still move cleanly through Landing → Bronze instead of being blocked.
+  - **If missing:** Hold only that `(drop_date, system)` at Landing, log it, and keep processing all
+    other systems and days.
 
 ### Landing Layer Checklist (for any future ETL project)
 1. **Least-privilege connection:** Connect to S3 using a limited IAM role/profile (like `adi-pipeline`), never your admin user.
 2. **Manifest check:** Confirm the day's `manifest.json` (packing slip) exists. If missing → log it and skip that day (don't crash the rest).
 3. **Completeness check:** Confirm every file listed in `manifest.json` exists locally *before* uploading anything (no half-uploaded days).
-4. **Idempotency + content check:** Before uploading a file, check if it's already in S3 with the **same size AND same hash (MD5/`ETag`)**. Same → skip. Different → **conflict: never overwrite**, store under `landing/conflicts/` and alert (D-014, full design in `docs/LANDING_DESIGN.md`).
-5. **Immutable path + manifest last:** Upload to a predictable prefix with the date (`landing/drops/<date>/<system>/<file>`), and upload **`manifest.json` last** (so downstream Bronze only sees it once every CSV is safely in S3).
-6. **Summary & error handling:** Log how many files uploaded/skipped and any problem days — and never swallow real AWS errors (only treat `404`/`NoSuchKey` as "not uploaded yet").
+4. **Idempotency + conflict routing (never overwrite Landing!):** Check each file against S3:
+   - Not in S3 → upload to `landing/drops/<date>/<system>/<file>`.
+   - Same size **and** same hash (`MD5`/`ETag`) → skip (idempotent).
+   - Different size **or** different hash → **conflict: never overwrite**, store under `landing/conflicts/<date>/<system>/<file>` + `.conflict.json` sidecar (`when_received`, `original_file`, sizes, `original_etag`, `new_md5`, `reason`), log `WARNING`, and hold that system's `manifest.json` (D-014, full design in `docs/LANDING_DESIGN.md`).
+5. **Immutable path + manifest last:** Upload each system's CSVs first and its **`manifest.json` last** (so downstream Bronze only sees it once every CSV is safely in S3).
+6. **Structured logging & error handling:** Use Python `logging` (stdout → CloudWatch in AWS + `logs/landing.log` locally) — and never swallow real AWS errors (only treat `404`/`NoSuchKey` as "not uploaded yet").
 - **Library:** `boto3` (AWS SDK for Python) talks to S3.
 
 ## 5. Landing Design Decisions, Trade-offs & Production

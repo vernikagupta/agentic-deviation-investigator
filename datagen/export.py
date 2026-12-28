@@ -1,6 +1,6 @@
 """Export layer: turn the clean truth into messy DAILY DROPS per source system.
 
-Layout:  data/raw/drops/YYYY-MM-DD/<system>/<file>.csv  (+ manifest.json)
+Layout:  data/raw/drops/YYYY-MM-DD/<system>/<file>.csv  (+ <system>/manifest.json)
 
 Each system delivers what it would really deliver on that day, with its own
 conventions and flaws: aliases, units, local time zones, late rows, resends,
@@ -58,9 +58,20 @@ class Exporter:
             self.manifest.setdefault(folder, {})[rel] = len(out)
 
     def write_manifests(self) -> None:
+        # Write one manifest.json per source system per day (independent systems in production).
         for folder, files in self.manifest.items():
-            p = self.out / "raw/drops" / folder / "manifest.json"
-            p.write_text(json.dumps({"drop_date": folder, "files": files}, indent=1))
+            by_system: dict[str, dict[str, int]] = {}
+            for rel, count in files.items():
+                system, filename = rel.split("/", 1)
+                by_system.setdefault(system, {})[filename] = count
+            for system, sys_files in by_system.items():
+                p = self.out / "raw/drops" / folder / system / "manifest.json"
+                p.write_text(
+                    json.dumps(
+                        {"drop_date": folder, "system": system, "files": sys_files},
+                        indent=1,
+                    )
+                )
 
     def path(self, rel: str) -> Path:
         p = self.out / rel
