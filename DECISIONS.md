@@ -155,3 +155,15 @@ One entry per major decision: what we chose, what else we considered, why.
   versions stay traceable. Bronze needs no special rebuild logic, because a new version is simply a new file.
   Option 2 allows changes in landing and overwrites bronze history; option 3 depends on a person remembering
   the marker. A fingerprint check can still be added later as a safety net that alerts on unexpected changes.
+
+## D-017 Silver keeps a current table and a `_history` table for changing records (Option B)
+- **Chosen:** for tables whose records update over time (`mes_batches`, `cmms_work_orders`,
+  `qms_deviations`), Silver writes **two** tables:
+  - `silver/<table>`: one row per key, latest version (fast normal queries).
+  - `silver/<table>_history`: every version with `available_from` = when that file landed (exact "as of T"
+    queries: filter `available_from <= T`, then take the latest version per key).
+  Immutable event/reading tables (e.g., `historian_test_signals`, line checks) keep only the current table.
+- **Considered:** A) current table only (breaks the fixed "as of" GMP acceptance criterion by leaking future
+  states into past investigations); C) history table only (easy to forget filtering to the latest version).
+- **Why:** satisfies the fixed GMP "as of" requirement without slowing down or complicating normal queries.
+  Full design: `docs/SILVER_DESIGN.md` section 7.

@@ -1,7 +1,7 @@
 # Silver layer design
 
 Status: design complete (28 Dec 2026), not built. First build: the FIT cart tables only (section 12).
-One decision is still open for Vernika: as-of history (section 7).
+As-of history decision finalized: Option B (D-017, section 7).
 
 Input: bronze as built by `src/pipeline/build_bronze.py` (commit 73ce40f):
 `bronze/<system>/<table>/drop_date=<date>/part.parquet` (v1) and
@@ -202,7 +202,7 @@ either row is fine. Rules 2 and 3 still pick one, so the result is always the sa
 - When a v2 appears, its `etag` is new in the history table (4.3), so that day is processed again and the
   upsert replaces the old rows. The winner rule (5.2, rule 2) makes sure v2 wins over v1.
 
-## 7. Open decision: keep the history of each record ("as of" questions)
+## 7. Decision (D-017): keep the history of each record ("as of" questions)
 
 **Problem.** CLAUDE.md: investigations use only data available at the investigation time. The upsert
 keeps only the latest version of each key. Example: an agent investigating "as of 3 Nov 12:00" must see
@@ -215,11 +215,10 @@ first assessment (which can be wrong) is replaced by the closed root cause.
 | B. Current table + history table | `silver/<table>` (one row per key) **and** `silver/<table>_history` (every version, with `available_from` = when it arrived) | Fast normal queries, correct "as of" queries | Two tables to keep in step |
 | C. History table only | Every version; "latest" computed when queried | One source of truth | Every normal query must filter to the latest version; easy to forget |
 
-**Recommendation: B.** `available_from` = the landing time of the file (from the bronze lineage). An
+**Decided (D-017): Option B.** `available_from` = the landing time of the file (from the bronze lineage). An
 "as of T" query reads `_history` where `available_from <= T` and takes the latest version per key.
 Needed for MES, CMMS and QMS (records that change). For readings that never change (signals, line checks)
 the current table is enough.
-**Vernika decides** → then record it in `DECISIONS.md`.
 
 ## 8. Steps in one silver run (per table)
 
@@ -369,7 +368,7 @@ silver/
 
 ## 14. Build order (next steps)
 
-1. Vernika decides section 7 (as-of history) → `DECISIONS.md`.
+1. ~~Vernika decides section 7 (as-of history) → `DECISIONS.md`~~ (done: **D-017**, Option B).
 2. Column mapping and cleaning for `historian_assembly_summary`, with tests that use small sample rows
    (both header formats, every fix in 12.1).
 3. Quarantine with reasons.
