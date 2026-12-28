@@ -129,8 +129,8 @@ The principle: **the system detects and holds, people decide, the decision is re
 | Per-system manifest (D-015) | ✔ implemented in `datagen`, Landing, and Bronze | — |
 | Logging | ✔ Python `logging` (stdout → CloudWatch + `logs/landing.log`) | — |
 | Header check | ✘ none | Compare header line with expected header |
-| Nothing arrives (freshness) | ✘ only existing folders are looked at | Expected-days check per source + alert |
-| Late days | ✘ not recorded | Log arrival delay |
+| Nothing arrives (freshness) | ✔ checks `EXPECTED_DAILY_SYSTEMS`, logs `WARNING`, saves in `_runs/` | Alerting (CloudWatch) |
+| Late days | ✔ logs `LATE DROP` + returns `delay_days` (skipped during bulk backfill) | Alerting (CloudWatch) |
 | Network retries | partly (boto3 retries by default) | Alert after retries fail |
 | Run record | ✔ JSON run record saved to `landing/_runs/<timestamp>.json` | — |
 
