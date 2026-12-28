@@ -99,12 +99,15 @@ def compute_md5(local_path):
 # WHAT: Fetch size + ETag metadata for ALL existing keys under an S3 prefix in bulk.
 # WHY: ~10 paginated list_objects_v2 calls beat 8,846+ slow sequential head_object calls.
 def list_existing_metadata(s3_client, bucket, prefix):
-    metadata = {}
+    metadata = {}  # maps s3_key -> {"size": int, "etag": str}
+    # WHY: S3 returns at most 1,000 files per call; paginator flips through every page automatically
     paginator = s3_client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        # WHY: page.get("Contents", []) safely handles an empty bucket/prefix (no KeyError)
         for obj in page.get("Contents", []):
             metadata[obj["Key"]] = {
                 "size": obj["Size"],
+                # WHY: S3 wraps ETag in double quotes like '"abc123"', so strip them for MD5 comparison
                 "etag": obj["ETag"].strip('"'),
             }
     return metadata
@@ -113,6 +116,7 @@ def list_existing_metadata(s3_client, bucket, prefix):
 # WHAT: Compare a local file against S3 and classify it as "missing", "match", or "conflict".
 # WHY: Distinguishes first-time uploads, safe idempotent retries, and dangerous content changes.
 def check_existing_file(s3_client, bucket, s3_key, local_size, local_md5, existing_metadata=None):
+    # Fast path: look up in the bulk-listed dict from list_existing_metadata() (no extra network call!)
     if existing_metadata is not None:
         info = existing_metadata.get(s3_key)
         if info is None:
@@ -163,14 +167,15 @@ def check_existing_file(s3_client, bucket, s3_key, local_size, local_md5, existi
 #      of the exact same conflict file, while a genuinely different 3rd version (new MD5) still saves!
 def find_existing_conflict(s3_client, bucket, drop_date, system, filename, local_md5):
     file_path = Path(filename)
-    md5_short = local_md5[:8]
+    md5_short = local_md5[:8]  # first 8 hex chars of MD5 (matches D-014 conflict filename suffix)
+    # Match "<stem>__*__<md5[:8]><ext>" so the timestamp in the middle is ignored
     prefix = f"{CONFLICTS_PREFIX}/{drop_date}/{system}/{file_path.stem}__"
     suffix = f"__{md5_short}{file_path.suffix}"
 
     resp = s3_client.list_objects_v2(Bucket=bucket, Prefix=prefix)
     for obj in resp.get("Contents", []):
         if obj["Key"].endswith(suffix):
-            return obj["Key"]
+            return obj["Key"]  # already recorded — caller will skip writing a duplicate copy
     return None
 
 
@@ -469,6 +474,7 @@ FATAL_S3_ERROR_CODES = ("NoSuchBucket", "AccessDenied", "InvalidAccessKeyId", "E
 # WHY: Looping only over folders that exist misses silent outages (like a 3-day historian outage).
 def check_silent_systems(drops_dir, expected_systems=EXPECTED_DAILY_SYSTEMS):
     silent = []
+    # Check each date folder in chronological order for missing expected daily systems
     for drop_folder in sorted([p for p in drops_dir.iterdir() if p.is_dir()]):
         present_systems = {p.name for p in drop_folder.iterdir() if p.is_dir()}
         for system in expected_systems:
@@ -578,6 +584,7 @@ def upload_all_drops(s3_client, bucket=BUCKET_NAME, drops_dir=LOCAL_DROPS_DIR, m
 # WHY: Terminal output disappears and local logs stay on one laptop — this gives GMP audits and
 #      dashboards a permanent, queryable record in S3 of what ran, succeeded, or was held.
 def write_run_record(s3_client, bucket, summary):
+    # UTC timestamp in the filename ensures every run gets its own unique receipt (never overwrites)
     run_time = datetime.now(timezone.utc)
     run_stamp = run_time.strftime("%Y%m%dT%H%M%SZ")
     run_key = f"{RUNS_PREFIX}/{run_stamp}.json"
@@ -588,6 +595,7 @@ def write_run_record(s3_client, bucket, summary):
         "files_uploaded": summary["uploaded"],
         "files_skipped": summary["skipped"],
         "conflicts": summary["conflicts"],
+        # Convert tuples into named dicts so the JSON is self-explanatory for dashboards/auditors
         "silent_systems": [
             {"drop_date": day, "system": system}
             for day, system in summary.get("silent_systems", [])
@@ -602,7 +610,7 @@ def write_run_record(s3_client, bucket, summary):
         Bucket=bucket,
         Key=run_key,
         Body=json.dumps(record, indent=2).encode("utf-8"),
-        ContentType="application/json",
+        ContentType="application/json",  # WHY: lets browsers/tools render it directly as JSON
     )
     logger.info("Run record saved: %s", run_key)
     return run_key
@@ -611,7 +619,9 @@ def write_run_record(s3_client, bucket, summary):
 # WHAT: Create an S3 client using our least-privilege AWS CLI profile.
 # WHY: Session proves who we are via default, then assumes adi-pipeline-role for limited S3 access.
 def make_s3_client(profile_name=AWS_PROFILE):
+    # Session = who you are (reads ~/.aws/config -> default -> assumes adi-pipeline-role)
     session = boto3.Session(profile_name=profile_name)
+    # .client("s3") = open a connection specifically to S3 (AWS has 200+ services)
     return session.client("s3")
 
 
