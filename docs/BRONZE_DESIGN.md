@@ -125,22 +125,21 @@ incomplete (same rule as D-015). Each layer decides only about its own output.
 | Item | Today | Gap |
 |---|---|---|
 | Raw text, no NaN conversion | ✔ | — |
-| Row count vs manifest | ✔ file skipped | Not recorded anywhere permanent |
-| Lineage columns | ✔ | Optional: also store the landing file's MD5 |
+| Row count vs manifest | ✔ quarantined with `.quarantine.json` sidecar | — |
+| Lineage columns | ✔ (`drop_date`, `version`, `source_file`, `ingested_at`) | Optional: also store the landing file's MD5 |
 | Fixed path per table per day, skip if built | ✔ | — |
 | Late days picked up | ✔ | — |
-| One bad file stops the run | ✘ an exception in a worker ends the whole run | Per-file error handling, quarantine, continue |
-| Error types (temporary / file / system) | ✘ | Retry only temporary; stop on system errors |
-| Quarantine records | ✘ printed only | `bronze/_quarantine/` |
-| Run record | ✘ printed only | `bronze/_runs/` |
+| One bad file stops the run | ✔ per-file `try/except`, quarantined, other files continue | — |
+| Error types (temporary / file / system) | ✔ fatal S3 errors stop fast; file errors quarantine | Explicit retry wrapper for temporary errors |
+| Quarantine records | ✔ `bronze/quarantine/<date>/<system>/` (file + `.quarantine.json`) | — |
+| Run record | ✔ `bronze/_runs/<UTC>.json` | — |
 | Expected columns check (both schemas) | ✘ | Known header sets per table |
-| Version partitions (D-016) | ✘ | `version=<n>/` in the path |
-| Global `overwrite` flag | ✘ exists, rewrites everything | Remove; narrow, logged rebuilds only |
+| Version partitions (D-016) | ✔ `version=<n>/` for `v2+` (v1 backward-compatible) | — |
+| Global `overwrite` flag | ✔ removed (corrections arrive as `v2+` only) | — |
 | One run at a time | ✘ | Scheduler setting; log when skipped |
-| Tests | ✘ none | Path function, row-count check, quarantine on a bad file |
+| Tests | ✔ 6 unit tests in `tests/test_build_bronze.py` | — |
 
-Next coding steps, in order: per-file error handling and quarantine → run record → expected columns →
-remove `overwrite` → versions (with landing conflicts) → tests.
+Next coding steps, in order: expected columns check (both schemas) → scheduler single-run lock → Silver layer.
 
 ## 10. Interview summary
 

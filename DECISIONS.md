@@ -146,8 +146,9 @@ One entry per major decision: what we chose, what else we considered, why.
   `v2/manifest.json` (uploaded last) that lists **only the corrected files**. The original (v1) is never
   changed. Bronze treats the new version as new input and writes it to its own partition, e.g.
   `bronze/autoclave/cycles/drop_date=2026-12-25/version=2/part.parquet`; version 1 stays. Silver uses, for
-  each file of a day, the highest version available. **Status: planned**, built together with the conflict
-  handling.
+  each file of a day, the highest version available. **Status: implemented** in
+  `src/pipeline/resolve_conflict.py`, `src/pipeline/build_bronze.py`, `tests/test_resolve_conflict.py`,
+  and `tests/test_build_bronze.py`.
 - **Considered:** 2) bronze compares landing fingerprints (MD5 / S3 version ID) and rebuilds a day when they
   change; 3) a manual "rebuild this day" marker created when the correction is approved.
 - **Why:** keeps landing and bronze append-only, consistent with D-014: nothing is overwritten and both
