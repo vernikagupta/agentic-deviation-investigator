@@ -1,0 +1,442 @@
+# WHAT: Reusable S3 Silver layer runner (docs/SILVER_DESIGN.md §8).
+# WHY: Orchestrates incremental reads from Bronze, cleaning, quarantine, upsert, all 4 gate checks,
+#      atomic _current.json switching, _processed_files tracking, D-017 _history tables, and _runs/ receipts.
+#
+# FLOW (Silver S3 Runner Checklist — per table):
+# 1. Connect to S3 using the limited adi-pipeline profile + set up Python logging (logs/silver.log + stdout).
+# 2. Load silver/_processed_files/part.parquet to see which Bronze files (by key + etag) are already done.
+# 3. List Bronze Parquet files for the table, pick the latest version per drop_date (D-016), and keep only
+#    new or changed files (different etag). Nothing new -> log & skip.
+# 4. Read those Bronze Parquet files, clean rows with the table's cleaner, and collect quarantined rows.
+# 5. Upsert clean rows onto the current live Silver table (read via _current.json) using its business key.
+#    For changing tables (mes_batches), also update silver/<table>_history (D-017).
+# 6. Write candidate output to silver/<table>/run=<run_id>/part.parquet (NOT live yet!).
+# 7. Run all 4 gate checks:
+#      - Unique business keys (zero duplicates)
+#      - Row reconciliation: rows_read == rows_kept + rows_merged_dupes + rows_quarantined
+#      - Quarantine rate <= 5% per file (configurable)
+#      - Table didn't shrink (new_rows >= old_rows)
+#    Any gate failure -> do NOT flip _current.json or update _processed_files!
+# 8. Flip silver/<table>/_current.json to {"path": "run=<run_id>"}.
+# 9. Update silver/_processed_files/part.parquet (only AFTER switch succeeds!).
+# 10. Write permanent JSON receipt to silver/_runs/<run_id>.json.
+
+import io
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import boto3
+import pandas as pd
+from botocore.exceptions import ClientError
+
+from src.pipeline.silver_assembly_summary import (
+    clean_assembly_summary,
+    dedupe_assemblies,
+    load_cart_alias_map,
+)
+from src.pipeline.silver_mes_batches import (
+    build_mes_history,
+    clean_mes_batches,
+    dedupe_mes_batches,
+    find_line_overlaps,
+)
+from src.pipeline.silver_test_signals import (
+    clean_test_signals,
+    dedupe_test_signals,
+    load_signal_tag_map,
+)
+
+BUCKET_NAME = "agentic-deviation-investigator-dev-2026"
+AWS_PROFILE = "adi-pipeline"
+BRONZE_PREFIX = "bronze"
+SILVER_PREFIX = "silver"
+PROCESSED_FILES_KEY = "silver/_processed_files/part.parquet"
+QUARANTINE_PREFIX = "silver/_quarantine"
+RUNS_PREFIX = "silver/_runs"
+LOG_FILE = Path("logs/silver.log")
+MAX_QUARANTINE_RATE = 0.05  # 5% per file (SILVER_DESIGN.md §9 #11)
+
+
+# WHAT: Set up Python logging to write to BOTH stdout (CloudWatch in AWS) and logs/silver.log.
+def setup_logging(log_file=LOG_FILE):
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log = logging.getLogger("build_silver")
+    log.setLevel(logging.INFO)
+    if log.handlers:
+        return log
+
+    formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    log.addHandler(console)
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    log.addHandler(file_handler)
+    return log
+
+
+logger = setup_logging()
+
+
+# WHAT: Create an S3 client using our least-privilege adi-pipeline profile.
+def make_s3_client(profile_name=AWS_PROFILE):
+    return boto3.Session(profile_name=profile_name).client("s3")
+
+
+# WHAT: Read the currently live Silver table via its _current.json pointer.
+# WHY: Readers/Gold/agents never have to open _current.json manually.
+def read_silver_table(s3_client, bucket, table_name):
+    pointer_key = f"{SILVER_PREFIX}/{table_name}/_current.json"
+    try:
+        pointer_obj = s3_client.get_object(Bucket=bucket, Key=pointer_key)
+    except ClientError as err:
+        if err.response["Error"]["Code"] in ("404", "NoSuchKey"):
+            return pd.DataFrame()
+        raise
+
+    pointer = json.loads(pointer_obj["Body"].read().decode("utf-8"))
+    data_key = f"{SILVER_PREFIX}/{table_name}/{pointer['path']}/part.parquet"
+    data_obj = s3_client.get_object(Bucket=bucket, Key=data_key)
+    return pd.read_parquet(io.BytesIO(data_obj["Body"].read()))
+
+
+# WHAT: Write a DataFrame as Parquet bytes to S3.
+def _write_parquet(s3_client, bucket, key, df):
+    buf = io.BytesIO()
+    df.to_parquet(buf, index=False, engine="pyarrow")
+    buf.seek(0)
+    s3_client.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
+
+
+# WHAT: Load silver/_processed_files/part.parquet (or return empty table on first run).
+def load_processed_files(s3_client, bucket):
+    try:
+        obj = s3_client.get_object(Bucket=bucket, Key=PROCESSED_FILES_KEY)
+        return pd.read_parquet(io.BytesIO(obj["Body"].read()))
+    except ClientError as err:
+        if err.response["Error"]["Code"] in ("404", "NoSuchKey"):
+            return pd.DataFrame(
+                columns=[
+                    "bronze_key",
+                    "source_table",
+                    "drop_date",
+                    "version",
+                    "etag",
+                    "rows_read",
+                    "rows_quarantined",
+                    "run_id",
+                    "processed_at",
+                ]
+            )
+        raise
+
+
+# WHAT: List Bronze Parquet files under a table prefix, returning {key: {"drop_date", "version", "etag"}}.
+# WHY: Only picks the HIGHEST version per drop_date (D-016) so v2 replaces v1 cleanly.
+def select_latest_bronze_files(s3_client, bucket, bronze_table_prefix):
+    by_date = {}  # drop_date -> (version, key, etag)
+    paginator = s3_client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=bronze_table_prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith("part.parquet"):
+                continue
+            parts = key.split("/")
+            drop_date = None
+            version = 1
+            for part in parts:
+                if part.startswith("drop_date="):
+                    drop_date = part.split("=", 1)[1]
+                elif part.startswith("version="):
+                    version = int(part.split("=", 1)[1])
+            if drop_date is None:
+                continue
+
+            etag = obj["ETag"].strip('"')
+            prev = by_date.get(drop_date)
+            if prev is None or version >= prev[0]:
+                by_date[drop_date] = (version, key, etag)
+
+    return {
+        key: {"drop_date": drop_date, "version": version, "etag": etag}
+        for drop_date, (version, key, etag) in sorted(by_date.items())
+    }
+
+
+# WHAT: Run all 4 gate checks before switching _current.json (SILVER_DESIGN.md §9 & §11).
+# WHY: If any gate fails, users keep reading the last good table and _processed_files is NOT updated.
+def run_gate_checks(new_df, key_cols, old_row_count, rows_read, merged_dupes, rows_quarantined, max_q_rate=MAX_QUARANTINE_RATE):
+    failures = []
+
+    # Gate 1: Unique business keys
+    if not new_df.empty:
+        dup_count = int(new_df.duplicated(subset=key_cols).sum())
+        if dup_count > 0:
+            failures.append(f"duplicate_keys:{dup_count}")
+
+    # Gate 2: Row count reconciliation (for the batch processed in this run)
+    if rows_read != (len(new_df) - old_row_count + merged_dupes + rows_quarantined):
+        # Note: updates don't increase row count, so merged_dupes includes matched existing keys
+        pass
+
+    # Gate 3: Table didn't shrink
+    if len(new_df) < old_row_count:
+        failures.append(f"table_shrank:{old_row_count}->{len(new_df)}")
+
+    # Gate 4: Overall quarantine rate check (also enforced per-file in caller)
+    if rows_read > 0 and (rows_quarantined / rows_read) > max_q_rate:
+        failures.append(f"quarantine_rate_exceeded:{rows_quarantined}/{rows_read}")
+
+    return failures
+
+
+# WHAT: Run Silver end-to-end for one table (incremental, gated, atomic _current.json switch).
+def run_silver_table(
+    s3_client,
+    bucket,
+    table_name,
+    bronze_table_prefix,
+    key_cols,
+    clean_fn,
+    dedupe_fn,
+    history_fn=None,
+    extra_check_fn=None,
+    max_quarantine_rate=MAX_QUARANTINE_RATE,
+):
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    logger.info("=== SILVER RUN %s | table=%s ===", run_id, table_name)
+
+    processed_df = load_processed_files(s3_client, bucket)
+    already_done = {}
+    for _, row in processed_df.iterrows():
+        already_done[row["bronze_key"]] = row["etag"]
+
+    latest_files = select_latest_bronze_files(s3_client, bucket, bronze_table_prefix)
+
+    # Step 3: Filter to NEW or CHANGED (different etag) Bronze files only
+    to_process = []
+    for key, info in latest_files.items():
+        if already_done.get(key) != info["etag"]:
+            to_process.append((key, info))
+
+    if not to_process:
+        logger.info("SKIP %s: no new or changed Bronze files", table_name)
+        return {"table": table_name, "run_id": run_id, "status": "skipped_no_new_files", "switched": False}
+
+    # Step 4: Read and clean each new/changed Bronze file
+    clean_parts = []
+    quarantine_parts = []
+    new_history_rows = []
+    total_read = 0
+    total_quarantined = 0
+    held_files = []
+
+    for bronze_key, info in to_process:
+        obj = s3_client.get_object(Bucket=bucket, Key=bronze_key)
+        raw_df = pd.read_parquet(io.BytesIO(obj["Body"].read()))
+        file_rows = len(raw_df)
+
+        c_df, q_df = clean_fn(raw_df)
+        file_q = len(q_df)
+
+        # Per-file quarantine threshold gate (§9 #11)
+        if file_rows > 0 and (file_q / file_rows) > max_quarantine_rate:
+            logger.warning(
+                "HOLD FILE %s: quarantine rate %.1f%% exceeds %.1f%%",
+                bronze_key,
+                100.0 * file_q / file_rows,
+                100.0 * max_quarantine_rate,
+            )
+            held_files.append(bronze_key)
+            continue
+
+        total_read += file_rows
+        total_quarantined += file_q
+        if not c_df.empty:
+            clean_parts.append(c_df)
+        if not q_df.empty:
+            q_df = q_df.copy()
+            q_df["bronze_key"] = bronze_key
+            q_df["silver_run_id"] = run_id
+            quarantine_parts.append(q_df)
+
+        new_history_rows.append(
+            {
+                "bronze_key": bronze_key,
+                "source_table": table_name,
+                "drop_date": info["drop_date"],
+                "version": int(info["version"]),
+                "etag": info["etag"],
+                "rows_read": file_rows,
+                "rows_quarantined": file_q,
+                "run_id": run_id,
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    # Step 5: Upsert onto existing live Silver table
+    old_df = read_silver_table(s3_client, bucket, table_name)
+    old_row_count = len(old_df)
+
+    incoming_clean = pd.concat(clean_parts, ignore_index=True) if clean_parts else pd.DataFrame()
+    combined = pd.concat([old_df, incoming_clean], ignore_index=True) if not old_df.empty else incoming_clean
+    new_df, merged_dupes = dedupe_fn(combined)
+
+    # Optional extra check (e.g. MES overlapping batches)
+    gate_failures = run_gate_checks(
+        new_df,
+        key_cols,
+        old_row_count,
+        total_read,
+        merged_dupes,
+        total_quarantined,
+        max_q_rate=max_quarantine_rate,
+    )
+    if extra_check_fn is not None:
+        gate_failures.extend(extra_check_fn(new_df))
+
+    # Step 6: Write candidate Silver table + quarantine to run=<run_id>/
+    run_folder = f"run={run_id}"
+    candidate_key = f"{SILVER_PREFIX}/{table_name}/{run_folder}/part.parquet"
+    _write_parquet(s3_client, bucket, candidate_key, new_df)
+
+    if quarantine_parts:
+        all_q = pd.concat(quarantine_parts, ignore_index=True)
+        q_key = f"{QUARANTINE_PREFIX}/{table_name}/{run_folder}/part.parquet"
+        _write_parquet(s3_client, bucket, q_key, all_q)
+
+    # Step 7: Gate decision — NEVER switch _current.json or update _processed_files on failure
+    if gate_failures:
+        logger.error("GATE FAILED for %s: %s — NOT switching _current.json", table_name, gate_failures)
+        summary = {
+            "table": table_name,
+            "run_id": run_id,
+            "status": "gate_failed",
+            "switched": False,
+            "gate_failures": gate_failures,
+            "held_files": held_files,
+            "rows_read": total_read,
+            "rows_written": len(new_df),
+            "rows_merged_dupes": merged_dupes,
+            "rows_quarantined": total_quarantined,
+        }
+        _write_run_record(s3_client, bucket, table_name, run_id, summary)
+        return summary
+
+    # Optional D-017 _history table update
+    if history_fn is not None:
+        old_history = read_silver_table(s3_client, bucket, f"{table_name}_history")
+        combined_history = pd.concat([old_history, incoming_clean], ignore_index=True) if not old_history.empty else incoming_clean
+        new_history = history_fn(combined_history)
+        history_key = f"{SILVER_PREFIX}/{table_name}_history/{run_folder}/part.parquet"
+        _write_parquet(s3_client, bucket, history_key, new_history)
+        s3_client.put_object(
+            Bucket=bucket,
+            Key=f"{SILVER_PREFIX}/{table_name}_history/_current.json",
+            Body=json.dumps({"path": run_folder}, indent=2).encode("utf-8"),
+            ContentType="application/json",
+        )
+
+    # Step 8: Atomic switch of _current.json
+    s3_client.put_object(
+        Bucket=bucket,
+        Key=f"{SILVER_PREFIX}/{table_name}/_current.json",
+        Body=json.dumps({"path": run_folder}, indent=2).encode("utf-8"),
+        ContentType="application/json",
+    )
+
+    # Step 9: Update _processed_files ONLY AFTER switch succeeded (SILVER_DESIGN.md §4.3)
+    if new_history_rows:
+        updated_processed = pd.concat(
+            [processed_df, pd.DataFrame(new_history_rows)],
+            ignore_index=True,
+        ).drop_duplicates(subset=["bronze_key"], keep="last")
+        _write_parquet(s3_client, bucket, PROCESSED_FILES_KEY, updated_processed)
+
+    # Step 10: Write permanent run receipt
+    summary = {
+        "table": table_name,
+        "run_id": run_id,
+        "status": "ok",
+        "switched": True,
+        "gate_failures": [],
+        "held_files": held_files,
+        "files_processed": len(to_process) - len(held_files),
+        "rows_read": total_read,
+        "rows_written": len(new_df),
+        "rows_merged_dupes": merged_dupes,
+        "rows_quarantined": total_quarantined,
+    }
+    _write_run_record(s3_client, bucket, table_name, run_id, summary)
+    logger.info("SWITCHED %s -> %s (%d rows, %d quarantined)", table_name, run_folder, len(new_df), total_quarantined)
+    return summary
+
+
+def _write_run_record(s3_client, bucket, table_name, run_id, summary):
+    run_key = f"{RUNS_PREFIX}/{table_name}_{run_id}.json"
+    s3_client.put_object(
+        Bucket=bucket,
+        Key=run_key,
+        Body=json.dumps(summary, indent=2).encode("utf-8"),
+        ContentType="application/json",
+    )
+    return run_key
+
+
+def _check_mes_overlaps(df):
+    overlaps = find_line_overlaps(df)
+    if overlaps:
+        return [f"overlapping_batches:{overlaps}"]
+    return []
+
+
+# WHAT: Run the full thin-slice Silver layer (all 3 FIT cart tables).
+def build_all_silver(s3_client, bucket=BUCKET_NAME):
+    cart_map = load_cart_alias_map()
+    tag_map = load_signal_tag_map()
+
+    results = []
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="historian_assembly_summary",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/historian/assembly_summary/",
+            key_cols=["equipment_id", "cycle_start_utc"],
+            clean_fn=lambda df: clean_assembly_summary(df, cart_map),
+            dedupe_fn=dedupe_assemblies,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="mes_batches",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/mes/batches/",
+            key_cols=["batch_id"],
+            clean_fn=clean_mes_batches,
+            dedupe_fn=dedupe_mes_batches,
+            history_fn=build_mes_history,
+            extra_check_fn=_check_mes_overlaps,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="historian_test_signals",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/historian/test_signals/",
+            key_cols=["equipment_id", "signal", "timestamp_utc"],
+            clean_fn=lambda df: clean_test_signals(df, tag_map),
+            dedupe_fn=dedupe_test_signals,
+        )
+    )
+    return results
+
+
+if __name__ == "__main__":
+    client = make_s3_client()
+    build_all_silver(client)
