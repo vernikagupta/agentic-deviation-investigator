@@ -148,4 +148,22 @@ python -m src.pipeline.upload_landing
 
 # Run Bronze build
 python -m src.pipeline.build_bronze
+
+# Run Silver build
+python -m src.pipeline.build_silver
 ```
+
+---
+
+## 6. Real Issues Caught & Fixed (During Live AWS Runs)
+
+| Layer | Issue Caught Live | Root Cause | Fix |
+|---|---|---|---|
+| **Landing** | `MissingDependencyException: botocore[crt]` | `default` profile uses modern browser login (`aws login`), which requires the `crt` extra for `boto3` | Changed `requirements.txt` to `boto3[crt]>=1.34` |
+| **Landing / Bronze** | Sequential `head_object` took 2+ hours across 8,846 files | 2 separate network calls per file from laptop to `us-east-1` | Bulk-list keys once with `list_objects_v2` paginator + `ThreadPoolExecutor(max_workers=10)` |
+| **Silver** | Normal daily files falsely held at `20.0%`–`100.0%` quarantined | On tiny 1–5 row daily files, 1 normal junk row explodes the `%` rate | Added `MIN_ROWS_FOR_RATE_GATE = 50` (per-file and Gate 4 `%` checks only fire on ≥ 50 rows; junk rows are still quarantined normally) |
+| **Silver** | All post-Oct 2025 `test_signals` files held at `5.3%` quarantined | v2 step tag suffix was coded as `"STEP_IDX"` instead of the real `"STEP"` (`PLT1.LB.FITC1.STEP`) | Fixed `"STEP_IDX"` → `"STEP"` in `silver_test_signals.py`. Because held files were never marked done in `_processed_files`, re-running Silver picked up only those 365 files and finished with `2,125,464` rows, `0` quarantined |
+| **Silver** | Reading ~2,100 Bronze Parquet files sequentially took ~10 min | Single-threaded S3 `get_object` loop | Parallelized Bronze reads inside `build_silver.py` with `ThreadPoolExecutor(max_workers=10)` (~1.5 min total) |
+| **Silver** | Unknown/renamed columns in one file would stop the whole table run | `clean_fn(raw_df)` raised `ValueError` uncaught inside `_process_one_file()` | Caught `ValueError` per file in `build_silver.py`: logs `ERROR: HOLD FILE`, adds to `held_files` in `silver/_runs/`, skips `_processed_files` so it retries after fix, and keeps processing all valid files |
+| **Silver** | Small daily files (`<50` rows) never triggered the 5% quarantine `%` gate | Per-file `%` only works on large files (`test_signals`) | Split rules into **row** (normal junk/test) vs. **file** (`FILE_LEVEL_RULE_IDS` parse/tag errors → hold file immediately), hold any multi-row file where **all rows** fail, and added an alert-only **14-day rolling quarantine rate** (`check_rolling_quarantine_rate()`) saved to `silver/_runs/` |
+| **Silver** | `available_from` used `record_updated_at` (write time) instead of arrival time | Fine for MES (same-day), but leaks late records like QMS (1–5 days late) into past `"as of"` queries | Changed `available_from` to arrival time (`ingested_at` → `drop_date` UTC → `record_updated_at` fallback) in `silver_mes_batches.py` before adding CMMS/QMS |
