@@ -65,6 +65,36 @@ For full architectural rationale, see [`docs/LANDING_DESIGN.md`](../../docs/LAND
 
 ## 3. Silver Layer — `silver_assembly_summary.py`
 
+### Silver in Simple Bullet Points
+- **Goal:** Turn messy raw **Bronze** text tables into **one clean, trusted table per source table** across all 2 years.
+- **No cross-system joins:** Each table is cleaned on its own (joins like assembly → batch happen later in **Gold**).
+- **Latest version wins:** Reads only new or changed Bronze files (tracked by `etag` in `silver/_processed_files`), including approved `v2+` corrections.
+- **Standardize everything:** Fix column renames, convert `"-"` to missing, strip units (`"85 s"` → `85`), convert timestamps to **UTC**, cast numbers properly, and map cart aliases (`A1`, `FITC_A1`, `Cart A1` → `FITC-A1`).
+- **One row per real thing:** Deduplicate / upsert by **cleaned business key** (e.g., `batch_id` or `equipment_id + cycle_start_utc`). If a record updates twice, the latest source update time (`record_updated_at`) wins — not delivery date.
+- **Keep history for changing records (D-017):** Tables like `mes_batches`, `cmms_work_orders`, and `qms_deviations` also keep a `_history` table so **"as of"** investigations never see future updates.
+- **Never silently drop bad rows:** Junk or unparseable rows go to `silver/_quarantine/` with the exact reason.
+- **Safe switch + receipt:** Write to a new `run=<id>/` folder → check gates (unique keys, reconciliation, ≤5% quarantine, didn't shrink) → flip `_current.json` → record the run in `silver/_runs/`. If anything fails, users stay on the last good table!
+
+### How `_current.json` Works (Atomic Switch)
+Each Silver table has a tiny 1-line pointer file `silver/<table>/_current.json` that stores which `run=<UTC>` folder is currently live:
+```text
+silver/mes_batches/
+  _current.json                  → {"path": "run=20261230T145500Z"}
+  run=20261229T145500Z/part.parquet   # old complete copy (kept for rollback)
+  run=20261230T145500Z/part.parquet   # new copy (switched only after all gate checks pass)
+```
+- **Why?** A new run writes and validates inside a **new** `run=<UTC>` folder while readers keep using the old one. Only when **all** gate checks pass do we update `_current.json` — so a crash halfway never exposes a partial or broken table.
+- **How users read it:** A helper function reads `_current.json`, gets the folder name, and opens `part.parquet` from inside it. Readers never have to check `_current.json` manually.
+- **Industry equivalent:** This is the lightweight, plain-S3 version of what **Delta Lake** (`_delta_log/`), **Apache Iceberg** (`metadata.json`), and **Snowflake / AWS Glue** do behind the scenes.
+
+### The 4 Gate Checks Before Flipping `_current.json`
+1. **Unique business keys:** Every key appears at most once (zero duplicates after upsert).
+2. **Row count reconciliation:** `rows read == rows kept + rows merged as dupes + rows quarantined` (zero silent loss).
+3. **Quarantine rate ≤ 5% per file:** Normal junk is ~1%; > 5% signals a file/schema problem → hold the file and alert.
+4. **Table didn't shrink:** `new row count >= old row count` (upsert never deletes keys; a smaller table means a filter bug).
+
+If **any** gate fails, `_current.json` and `silver/_processed_files` are **not** updated — users stay on the last good table. Only after all 4 pass do we flip `_current.json`, record processed files, and write `silver/_runs/<UTC>.json`.
+
 ### What It Does
 **Promise:** *Turn raw Bronze text into one clean, typed, deduplicated table per source table across all days, with zero silent row drops.*
 
