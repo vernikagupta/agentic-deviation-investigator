@@ -32,7 +32,7 @@ V1_SIGNAL_SUFFIXES = {
 V2_SIGNAL_SUFFIXES = {
     "FLOW_MLMIN": "flow",
     "PRES_MBAR": "pressure",
-    "STEP_IDX": "step",
+    "STEP": "step",
 }
 
 
