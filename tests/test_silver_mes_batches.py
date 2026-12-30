@@ -106,12 +106,19 @@ def test_late_in_progress_never_overwrites_completed_and_history_keeps_both():
     assert current_df.loc[0, "tubs_processed"] == 2000
 
     # History table (D-017): BOTH IN_PROGRESS and COMPLETED preserved for "as of" queries
+    # available_from uses ARRIVAL time (drop_date/ingested_at), NOT record_updated_at!
+    # So late IN_PROGRESS (written Nov 3, arrived drop_date Nov 6) is NOT visible on Nov 5 — only COMPLETED (arrived Nov 4)!
     history_df = build_mes_history(clean_df)
     assert len(history_df) == 2
-    as_of = pd.Timestamp("2025-11-03T12:00:00Z")
-    visible = history_df[history_df["available_from"] <= as_of]
-    assert len(visible) == 1
-    assert visible.iloc[0]["status"] == "IN_PROGRESS"
+
+    as_of_nov_5 = pd.Timestamp("2025-11-05T12:00:00Z")
+    visible_nov_5 = history_df[history_df["available_from"] <= as_of_nov_5]
+    assert len(visible_nov_5) == 1
+    assert visible_nov_5.iloc[0]["status"] == "COMPLETED"
+
+    as_of_nov_7 = pd.Timestamp("2025-11-07T00:00:00Z")
+    visible_nov_7 = history_df[history_df["available_from"] <= as_of_nov_7]
+    assert len(visible_nov_7) == 2
 
 
 def test_find_line_overlaps_detects_overlap():

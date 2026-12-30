@@ -7,7 +7,9 @@
 # 2. Quarantine test and placeholder records: status == "TEST" or batch_id in ("B000000", "B000001", "NA-PENDING").
 # 3. Convert timestamps (batch_start, batch_end, record_updated_at) to UTC.
 # 4. Convert count columns (tubs_processed, total_good, rejects) from text to numeric (empty -> NaN).
-# 5. Build mes_batches_history (D-017): keep EVERY valid version with available_from = record_updated_at (or drop_date).
+# 5. Build mes_batches_history (D-017): keep EVERY valid version with available_from = arrival time
+#    (ingested_at from Bronze lineage, else drop_date UTC) — NOT record_updated_at, so late-arriving
+#    records (like QMS 1-5 days late) never leak into past "as of" investigations!
 # 6. Deduplicate mes_batches (current table) on batch_id using winner rule §5.2:
 #    highest record_updated_at -> highest version -> latest drop_date.
 # 7. Check for overlapping batches on the same line (check_no_line_overlaps).
@@ -123,10 +125,16 @@ def clean_mes_batches(raw_df):
             quarantine_rows.append(q_row)
             continue
 
-        # Step 5: available_from for D-017 "as of" queries (prefers record_updated_at, else drop_date)
-        available_from = ts_values["record_updated_at"]
+        # Step 5: available_from for D-017 "as of" queries MUST be ARRIVAL time (not source write time!).
+        # Priority: ingested_at (Bronze landing/ingestion timestamp) -> drop_date (UTC) -> record_updated_at fallback.
+        # WHY: QMS deviations arrive 1-5 days after being opened; using record_updated_at would leak them early!
+        available_from = pd.NaT
+        if raw_dict.get("ingested_at"):
+            available_from = pd.to_datetime(raw_dict["ingested_at"], utc=True, errors="coerce")
         if pd.isna(available_from) and raw_dict.get("drop_date"):
             available_from = pd.to_datetime(raw_dict["drop_date"], utc=True, errors="coerce")
+        if pd.isna(available_from):
+            available_from = ts_values["record_updated_at"]
 
         out_row = {
             "batch_id": batch_id,

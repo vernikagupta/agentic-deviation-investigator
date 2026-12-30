@@ -9,7 +9,11 @@ import json
 import pandas as pd
 from botocore.exceptions import ClientError
 
-from src.pipeline.build_silver import read_silver_table, run_silver_table
+from src.pipeline.build_silver import (
+    check_rolling_quarantine_rate,
+    read_silver_table,
+    run_silver_table,
+)
 from src.pipeline.silver_mes_batches import (
     build_mes_history,
     clean_mes_batches,
@@ -33,9 +37,14 @@ class FakeSilverS3:
             raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "GetObject")
         return {"Body": io.BytesIO(self.objects[Key]["body"])}
 
-    def put_object(self, Bucket, Key, Body, ContentType=None):
+    def put_object(self, Bucket, Key, Body, ContentType=None, IfNoneMatch=None):
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed", "Message": "Already exists"}}, "PutObject")
         etag = hashlib.md5(Body).hexdigest()
         self.objects[Key] = {"body": Body, "etag": f'"{etag}"'}
+
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
 
     def get_paginator(self, name):
         s3 = self
@@ -148,3 +157,145 @@ def test_gate_failure_does_not_switch_current_pointer():
     assert "duplicate_keys:1" in result["gate_failures"]
     assert "silver/mes_batches/_current.json" not in s3.objects
     assert "silver/_processed_files/part.parquet" not in s3.objects
+
+
+def test_unknown_schema_holds_only_bad_file_and_processes_good_file(caplog):
+    s3 = FakeSilverS3()
+
+    # Good file on Day 1
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-01/part.parquet",
+        pd.DataFrame([_mes_row("B1", "COMPLETED", "2025-11-01T06:00:00Z", "2025-11-01", good="100")]),
+    )
+    # Bad schema file on Day 2 (missing required columns)
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-02/part.parquet",
+        pd.DataFrame([{"wrong_col_a": "1", "wrong_col_b": "2"}]),
+    )
+
+    with caplog.at_level("ERROR", logger="build_silver"):
+        result = run_silver_table(
+            s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+            ["batch_id"], clean_mes_batches, dedupe_mes_batches,
+        )
+
+    assert result["status"] == "ok"
+    assert result["switched"] is True
+    assert result["held_files"] == ["bronze/mes/batches/drop_date=2025-11-02/part.parquet"]
+    assert "unknown schema" in caplog.text
+
+    # Good Day 1 row MUST still be live in Silver
+    current = read_silver_table(s3, "test-bucket", "mes_batches")
+    assert len(current) == 1
+    assert current.loc[0, "batch_id"] == "B1"
+
+
+def test_file_level_issue_and_all_rows_quarantined_hold_file(caplog):
+    s3 = FakeSilverS3()
+
+    # Good Day 1 file
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-01/part.parquet",
+        pd.DataFrame([_mes_row("B1", "COMPLETED", "2025-11-01T06:00:00Z", "2025-11-01", good="100")]),
+    )
+    # Day 2: unparseable numeric column (file-level issue MES-PARSE-NUM) -> HOLD file!
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-02/part.parquet",
+        pd.DataFrame([_mes_row("B2", "COMPLETED", "2025-11-02T06:00:00Z", "2025-11-02", good="NOT_A_NUM")]),
+    )
+    # Day 3: 2 test batches (2/2 rows quarantined on multi-row file) -> HOLD file!
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-03/part.parquet",
+        pd.DataFrame([
+            _mes_row("B000000", "TEST", "2025-11-03T06:00:00Z", "2025-11-03"),
+            _mes_row("B000001", "TEST", "2025-11-03T07:00:00Z", "2025-11-03"),
+        ]),
+    )
+
+    with caplog.at_level("WARNING", logger="build_silver"):
+        result = run_silver_table(
+            s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+            ["batch_id"], clean_mes_batches, dedupe_mes_batches,
+        )
+
+    assert result["status"] == "ok"
+    assert sorted(result["held_files"]) == [
+        "bronze/mes/batches/drop_date=2025-11-02/part.parquet",
+        "bronze/mes/batches/drop_date=2025-11-03/part.parquet",
+    ]
+    assert "file_level_issue" in caplog.text
+    assert "all_rows_quarantined" in caplog.text
+    assert len(read_silver_table(s3, "test-bucket", "mes_batches")) == 1
+
+
+def test_rolling_14d_quarantine_rate_alerts_without_blocking(caplog):
+    processed = pd.DataFrame([
+        # Old day outside 14-day window (all clean)
+        {"source_table": "mes_batches", "drop_date": "2025-10-01", "rows_read": 100, "rows_quarantined": 0},
+        # Recent 14-day window: 10 / 100 = 10% (> 5%)
+        {"source_table": "mes_batches", "drop_date": "2025-11-10", "rows_read": 50, "rows_quarantined": 5},
+    ])
+    new_rows = [
+        {"source_table": "mes_batches", "drop_date": "2025-11-15", "rows_read": 50, "rows_quarantined": 5},
+    ]
+
+    with caplog.at_level("WARNING", logger="build_silver"):
+        alert = check_rolling_quarantine_rate(processed, new_rows, "mes_batches")
+
+    assert alert is not None
+    assert "10.0%" in alert
+    assert "ALERT mes_batches" in caplog.text
+
+
+def test_reconciliation_gate_catches_silently_dropped_row():
+    s3 = FakeSilverS3()
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-01/part.parquet",
+        pd.DataFrame([
+            _mes_row("B1", "COMPLETED", "2025-11-01T06:00:00Z", "2025-11-01", good="100"),
+            _mes_row("B2", "COMPLETED", "2025-11-01T07:00:00Z", "2025-11-01", good="200"),
+        ]),
+    )
+
+    # Buggy cleaner that silently drops 1 row without quarantining it
+    def leaky_clean(df):
+        c_df, q_df = clean_mes_batches(df)
+        return c_df.iloc[:1], q_df
+
+    result = run_silver_table(
+        s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+        ["batch_id"], leaky_clean, dedupe_mes_batches,
+    )
+    assert result["status"] == "gate_failed"
+    assert result["switched"] is False
+    assert any(f.startswith("clean_reconciliation_mismatch:") for f in result["gate_failures"])
+
+
+def test_lock_skips_concurrent_run_and_releases_after(caplog):
+    s3 = FakeSilverS3()
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-01/part.parquet",
+        pd.DataFrame([_mes_row("B1", "COMPLETED", "2025-11-01T06:00:00Z", "2025-11-01", good="100")]),
+    )
+
+    # Simulate an already-running Silver job holding the lock
+    lock_key = "silver/_locks/mes_batches.lock.json"
+    s3.put_object("test-bucket", lock_key, b'{"run_id": "other-run"}')
+
+    with caplog.at_level("WARNING", logger="build_silver"):
+        blocked = run_silver_table(
+            s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+            ["batch_id"], clean_mes_batches, dedupe_mes_batches,
+        )
+    assert blocked["status"] == "skipped_locked"
+    assert blocked["switched"] is False
+    assert "another Silver run is already in progress" in caplog.text
+
+    # Once the lock is gone, the next run proceeds AND releases its own lock afterward
+    s3.delete_object("test-bucket", lock_key)
+    ok = run_silver_table(
+        s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+        ["batch_id"], clean_mes_batches, dedupe_mes_batches,
+    )
+    assert ok["status"] == "ok"
+    assert lock_key not in s3.objects

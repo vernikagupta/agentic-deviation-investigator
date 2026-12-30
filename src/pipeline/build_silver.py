@@ -56,9 +56,23 @@ SILVER_PREFIX = "silver"
 PROCESSED_FILES_KEY = "silver/_processed_files/part.parquet"
 QUARANTINE_PREFIX = "silver/_quarantine"
 RUNS_PREFIX = "silver/_runs"
+LOCKS_PREFIX = "silver/_locks"  # WHY: prevents two Silver runs for the same table colliding at once
 LOG_FILE = Path("logs/silver.log")
-MAX_QUARANTINE_RATE = 0.05  # 5% per file (SILVER_DESIGN.md §9 #11)
-MIN_ROWS_FOR_RATE_GATE = 50  # WHY: on tiny 4-5 row daily files, 1 normal junk row is 20-25% (false alarm!)
+MAX_QUARANTINE_RATE = 0.05  # 5% threshold (SILVER_DESIGN.md §9 #11)
+MIN_ROWS_FOR_RATE_GATE = 50  # WHY: skip % rate check on tiny windows (<50 rows) where 1 row explodes %
+ROLLING_WINDOW_DAYS = 14  # WHY: smooths out tiny daily files (4-5 rows/day) over a 14-day trend
+
+# Rule categorization: "file" issues mean a systematic format/parse bug -> hold the file.
+# Anything else (empty assembly row, test batch, pending ID) is a normal "row" issue -> quarantine row only.
+FILE_LEVEL_RULE_IDS = {
+    "ASM-PARSE-NUM",
+    "ASM-PARSE-TS",
+    "MES-PARSE-NUM",
+    "MES-PARSE-TS",
+    "SIG-TAG-UNKNOWN",
+    "SIG-PARSE-TS",
+    "SIG-PARSE-VAL",
+}
 
 
 # WHAT: Set up Python logging to write to BOTH stdout (CloudWatch in AWS) and logs/silver.log.
@@ -168,9 +182,56 @@ def select_latest_bronze_files(s3_client, bucket, bronze_table_prefix):
     }
 
 
-# WHAT: Run all 4 gate checks before switching _current.json (SILVER_DESIGN.md §9 & §11).
+# WHAT: Check the 14-day rolling quarantine rate across _processed_files + this run (alert only!).
+# WHY: Daily files can be tiny (4-5 rows), so a 14-day window catches real quality creep without false alarms.
+#      Alert-only because already-published good days should not be rolled back.
+def check_rolling_quarantine_rate(processed_df, new_history_rows, table_name, window_days=ROLLING_WINDOW_DAYS, max_q_rate=MAX_QUARANTINE_RATE):
+    combined_parts = []
+    if not processed_df.empty:
+        existing = processed_df[processed_df["source_table"] == table_name]
+        if not existing.empty:
+            combined_parts.append(existing[["drop_date", "rows_read", "rows_quarantined"]])
+    if new_history_rows:
+        combined_parts.append(pd.DataFrame(new_history_rows)[["drop_date", "rows_read", "rows_quarantined"]])
+    if not combined_parts:
+        return None
+
+    hist = pd.concat(combined_parts, ignore_index=True)
+    hist["_dt"] = pd.to_datetime(hist["drop_date"], errors="coerce")
+    hist = hist.dropna(subset=["_dt"])
+    if hist.empty:
+        return None
+
+    latest_dt = hist["_dt"].max()
+    cutoff = latest_dt - pd.Timedelta(days=window_days - 1)
+    recent = hist[hist["_dt"] >= cutoff]
+
+    window_read = int(recent["rows_read"].sum())
+    window_q = int(recent["rows_quarantined"].sum())
+    if window_read < MIN_ROWS_FOR_RATE_GATE:
+        return None
+
+    rate = window_q / window_read
+    if rate > max_q_rate:
+        msg = f"14d rolling quarantine rate {100.0 * rate:.1f}% ({window_q}/{window_read}) exceeds {100.0 * max_q_rate:.1f}%"
+        logger.warning("ALERT %s: %s", table_name, msg)
+        return msg
+    return None
+
+
+# WHAT: Run all gate checks before switching _current.json (SILVER_DESIGN.md §9 & §11).
 # WHY: If any gate fails, users keep reading the last good table and _processed_files is NOT updated.
-def run_gate_checks(new_df, key_cols, old_row_count, rows_read, merged_dupes, rows_quarantined, max_q_rate=MAX_QUARANTINE_RATE):
+def run_gate_checks(
+    new_df,
+    key_cols,
+    old_row_count,
+    combined_row_count,
+    rows_read,
+    incoming_clean_count,
+    merged_dupes,
+    rows_quarantined,
+    max_q_rate=MAX_QUARANTINE_RATE,
+):
     failures = []
 
     # Gate 1: Unique business keys
@@ -179,10 +240,13 @@ def run_gate_checks(new_df, key_cols, old_row_count, rows_read, merged_dupes, ro
         if dup_count > 0:
             failures.append(f"duplicate_keys:{dup_count}")
 
-    # Gate 2: Row count reconciliation (for the batch processed in this run)
-    if rows_read != (len(new_df) - old_row_count + merged_dupes + rows_quarantined):
-        # Note: updates don't increase row count, so merged_dupes includes matched existing keys
-        pass
+    # Gate 2a: Cleaning reconciliation (no rows silently lost inside clean_fn)
+    if rows_read != incoming_clean_count + rows_quarantined:
+        failures.append(f"clean_reconciliation_mismatch:{rows_read}!={incoming_clean_count}+{rows_quarantined}")
+
+    # Gate 2b: Dedupe/upsert reconciliation (no rows silently lost inside dedupe_fn)
+    if combined_row_count != len(new_df) + merged_dupes:
+        failures.append(f"dedupe_reconciliation_mismatch:{combined_row_count}!={len(new_df)}+{merged_dupes}")
 
     # Gate 3: Table didn't shrink
     if len(new_df) < old_row_count:
@@ -195,7 +259,37 @@ def run_gate_checks(new_df, key_cols, old_row_count, rows_read, merged_dupes, ro
     return failures
 
 
-# WHAT: Run Silver end-to-end for one table (incremental, gated, atomic _current.json switch).
+# WHAT: Try to create an atomic lock file in S3 using IfNoneMatch="*" (create only if missing).
+# WHY: Prevents two simultaneous Silver runs for the same table from corrupting _current.json or _processed_files.
+def acquire_lock(s3_client, bucket, table_name, run_id):
+    lock_key = f"{LOCKS_PREFIX}/{table_name}.lock.json"
+    body = json.dumps({"run_id": run_id, "started_at": datetime.now(timezone.utc).isoformat()}).encode("utf-8")
+    try:
+        s3_client.put_object(
+            Bucket=bucket,
+            Key=lock_key,
+            Body=body,
+            ContentType="application/json",
+            IfNoneMatch="*",  # S3 rejects with PreconditionFailed if another run already holds the lock
+        )
+        return lock_key
+    except ClientError as err:
+        code = err.response["Error"]["Code"]
+        if code in ("PreconditionFailed", "412"):
+            return None
+        raise
+
+
+# WHAT: Release the S3 lock file after a run finishes (always called in a finally block).
+def release_lock(s3_client, bucket, lock_key):
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=lock_key)
+    except ClientError as err:
+        # Note: adi-pipeline role has no s3:DeleteObject; log clearly so an operator knows if delete is blocked
+        logger.warning("Could not delete lock %s (%s)", lock_key, err.response["Error"]["Code"])
+
+
+# WHAT: Run Silver end-to-end for one table (locked, incremental, gated, atomic _current.json switch).
 def run_silver_table(
     s3_client,
     bucket,
@@ -209,6 +303,44 @@ def run_silver_table(
     max_quarantine_rate=MAX_QUARANTINE_RATE,
 ):
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    # Step 1: Acquire per-table lock (skip cleanly if another run is already in progress)
+    lock_key = acquire_lock(s3_client, bucket, table_name, run_id)
+    if lock_key is None:
+        logger.warning("SKIP %s: another Silver run is already in progress (lock exists)", table_name)
+        return {"table": table_name, "run_id": run_id, "status": "skipped_locked", "switched": False}
+
+    try:
+        return _run_silver_table_locked(
+            s3_client,
+            bucket,
+            table_name,
+            bronze_table_prefix,
+            key_cols,
+            clean_fn,
+            dedupe_fn,
+            run_id,
+            history_fn=history_fn,
+            extra_check_fn=extra_check_fn,
+            max_quarantine_rate=max_quarantine_rate,
+        )
+    finally:
+        release_lock(s3_client, bucket, lock_key)
+
+
+def _run_silver_table_locked(
+    s3_client,
+    bucket,
+    table_name,
+    bronze_table_prefix,
+    key_cols,
+    clean_fn,
+    dedupe_fn,
+    run_id,
+    history_fn=None,
+    extra_check_fn=None,
+    max_quarantine_rate=MAX_QUARANTINE_RATE,
+):
     logger.info("=== SILVER RUN %s | table=%s ===", run_id, table_name)
 
     processed_df = load_processed_files(s3_client, bucket)
@@ -234,8 +366,12 @@ def run_silver_table(
         obj = s3_client.get_object(Bucket=bucket, Key=bronze_key)
         raw_df = pd.read_parquet(io.BytesIO(obj["Body"].read()))
         file_rows = len(raw_df)
-        c_df, q_df = clean_fn(raw_df)
-        return bronze_key, info, file_rows, c_df, q_df
+        try:
+            c_df, q_df = clean_fn(raw_df)
+            return bronze_key, info, file_rows, c_df, q_df, None
+        except ValueError as err:
+            # Unknown schema (missing/renamed columns): hold ONLY this file (never guess, never crash other files)
+            return bronze_key, info, file_rows, None, None, str(err)
 
     clean_parts = []
     quarantine_parts = []
@@ -247,16 +383,38 @@ def run_silver_table(
     with ThreadPoolExecutor(max_workers=10) as executor:
         results = list(executor.map(_process_one_file, to_process))
 
-    for bronze_key, info, file_rows, c_df, q_df in results:
+    for bronze_key, info, file_rows, c_df, q_df, schema_error in results:
+        if schema_error is not None:
+            logger.error("HOLD FILE %s: unknown schema (%s)", bronze_key, schema_error)
+            held_files.append(bronze_key)
+            continue
+
         file_q = len(q_df)
 
-        # Per-file quarantine threshold gate (§9 #11):
-        # Skip % gate on tiny files (<50 rows) where 1 normal junk row looks like 20-100%.
+        # Categorize quarantine reasons: "file" (parse/format bug) vs. "row" (expected junk/test record)
+        has_file_level_issue = False
+        if not q_df.empty and "rule_id" in q_df.columns:
+            hit_rules = set(q_df["rule_id"].astype(str)) & FILE_LEVEL_RULE_IDS
+            if hit_rules:
+                has_file_level_issue = True
+
+        # Hold file if:
+        # 1. Systematic file-level rule hit (e.g. cannot parse column / unknown tag prefix), OR
+        # 2. ALL rows quarantined on a multi-row file (file_rows > 1 and file_q == file_rows), OR
+        # 3. Large file (>=50 rows) exceeds 5% quarantine rate.
+        all_rows_failed = file_rows > 1 and file_q == file_rows
         rate_exceeded = file_rows >= MIN_ROWS_FOR_RATE_GATE and (file_q / file_rows) > max_quarantine_rate
-        if rate_exceeded:
+        if has_file_level_issue or all_rows_failed or rate_exceeded:
+            if has_file_level_issue:
+                hold_reason = "file_level_issue"
+            elif all_rows_failed:
+                hold_reason = "all_rows_quarantined"
+            else:
+                hold_reason = "rate_exceeded"
             logger.warning(
-                "HOLD FILE %s: %d/%d rows quarantined (%.1f%%)",
+                "HOLD FILE %s (%s): %d/%d rows quarantined (%.1f%%)",
                 bronze_key,
+                hold_reason,
                 file_q,
                 file_rows,
                 100.0 * file_q / file_rows,
@@ -298,12 +456,14 @@ def run_silver_table(
 
     # Optional extra check (e.g. MES overlapping batches)
     gate_failures = run_gate_checks(
-        new_df,
-        key_cols,
-        old_row_count,
-        total_read,
-        merged_dupes,
-        total_quarantined,
+        new_df=new_df,
+        key_cols=key_cols,
+        old_row_count=old_row_count,
+        combined_row_count=len(combined),
+        rows_read=total_read,
+        incoming_clean_count=len(incoming_clean),
+        merged_dupes=merged_dupes,
+        rows_quarantined=total_quarantined,
         max_q_rate=max_quarantine_rate,
     )
     if extra_check_fn is not None:
@@ -337,27 +497,28 @@ def run_silver_table(
         _write_run_record(s3_client, bucket, table_name, run_id, summary)
         return summary
 
-    # Optional D-017 _history table update
+    # Optional D-017 _history candidate Parquet (written BEFORE switching any pointer)
     if history_fn is not None:
         old_history = read_silver_table(s3_client, bucket, f"{table_name}_history")
         combined_history = pd.concat([old_history, incoming_clean], ignore_index=True) if not old_history.empty else incoming_clean
         new_history = history_fn(combined_history)
         history_key = f"{SILVER_PREFIX}/{table_name}_history/{run_folder}/part.parquet"
         _write_parquet(s3_client, bucket, history_key, new_history)
-        s3_client.put_object(
-            Bucket=bucket,
-            Key=f"{SILVER_PREFIX}/{table_name}_history/_current.json",
-            Body=json.dumps({"path": run_folder}, indent=2).encode("utf-8"),
-            ContentType="application/json",
-        )
 
-    # Step 8: Atomic switch of _current.json
+    # Step 8: Atomic switch — MAIN table FIRST, then _history pointer second
     s3_client.put_object(
         Bucket=bucket,
         Key=f"{SILVER_PREFIX}/{table_name}/_current.json",
         Body=json.dumps({"path": run_folder}, indent=2).encode("utf-8"),
         ContentType="application/json",
     )
+    if history_fn is not None:
+        s3_client.put_object(
+            Bucket=bucket,
+            Key=f"{SILVER_PREFIX}/{table_name}_history/_current.json",
+            Body=json.dumps({"path": run_folder}, indent=2).encode("utf-8"),
+            ContentType="application/json",
+        )
 
     # Step 9: Update _processed_files ONLY AFTER switch succeeded (SILVER_DESIGN.md §4.3)
     if new_history_rows:
@@ -367,6 +528,14 @@ def run_silver_table(
         ).drop_duplicates(subset=["bronze_key"], keep="last")
         _write_parquet(s3_client, bucket, PROCESSED_FILES_KEY, updated_processed)
 
+    # Alert-only 14-day rolling quarantine rate check (does not block already-published good data)
+    rolling_alert = check_rolling_quarantine_rate(
+        processed_df,
+        new_history_rows,
+        table_name,
+        max_q_rate=max_quarantine_rate,
+    )
+
     # Step 10: Write permanent run receipt
     summary = {
         "table": table_name,
@@ -375,6 +544,7 @@ def run_silver_table(
         "switched": True,
         "gate_failures": [],
         "held_files": held_files,
+        "rolling_alert": rolling_alert,
         "files_processed": len(to_process) - len(held_files),
         "rows_read": total_read,
         "rows_written": len(new_df),
