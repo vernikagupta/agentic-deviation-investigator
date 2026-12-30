@@ -24,6 +24,7 @@
 import io
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor  # WHY: download/clean Bronze files in parallel (much faster)
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,6 +58,7 @@ QUARANTINE_PREFIX = "silver/_quarantine"
 RUNS_PREFIX = "silver/_runs"
 LOG_FILE = Path("logs/silver.log")
 MAX_QUARANTINE_RATE = 0.05  # 5% per file (SILVER_DESIGN.md §9 #11)
+MIN_ROWS_FOR_RATE_GATE = 50  # WHY: on tiny 4-5 row daily files, 1 normal junk row is 20-25% (false alarm!)
 
 
 # WHAT: Set up Python logging to write to BOTH stdout (CloudWatch in AWS) and logs/silver.log.
@@ -186,8 +188,8 @@ def run_gate_checks(new_df, key_cols, old_row_count, rows_read, merged_dupes, ro
     if len(new_df) < old_row_count:
         failures.append(f"table_shrank:{old_row_count}->{len(new_df)}")
 
-    # Gate 4: Overall quarantine rate check (also enforced per-file in caller)
-    if rows_read > 0 and (rows_quarantined / rows_read) > max_q_rate:
+    # Gate 4: Overall quarantine rate check (skip % gate on tiny incremental batches < 50 rows)
+    if rows_read >= MIN_ROWS_FOR_RATE_GATE and (rows_quarantined / rows_read) > max_q_rate:
         failures.append(f"quarantine_rate_exceeded:{rows_quarantined}/{rows_read}")
 
     return failures
@@ -226,7 +228,15 @@ def run_silver_table(
         logger.info("SKIP %s: no new or changed Bronze files", table_name)
         return {"table": table_name, "run_id": run_id, "status": "skipped_no_new_files", "switched": False}
 
-    # Step 4: Read and clean each new/changed Bronze file
+    # Step 4: Read and clean each new/changed Bronze file in parallel
+    def _process_one_file(item):
+        bronze_key, info = item
+        obj = s3_client.get_object(Bucket=bucket, Key=bronze_key)
+        raw_df = pd.read_parquet(io.BytesIO(obj["Body"].read()))
+        file_rows = len(raw_df)
+        c_df, q_df = clean_fn(raw_df)
+        return bronze_key, info, file_rows, c_df, q_df
+
     clean_parts = []
     quarantine_parts = []
     new_history_rows = []
@@ -234,21 +244,22 @@ def run_silver_table(
     total_quarantined = 0
     held_files = []
 
-    for bronze_key, info in to_process:
-        obj = s3_client.get_object(Bucket=bucket, Key=bronze_key)
-        raw_df = pd.read_parquet(io.BytesIO(obj["Body"].read()))
-        file_rows = len(raw_df)
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        results = list(executor.map(_process_one_file, to_process))
 
-        c_df, q_df = clean_fn(raw_df)
+    for bronze_key, info, file_rows, c_df, q_df in results:
         file_q = len(q_df)
 
-        # Per-file quarantine threshold gate (§9 #11)
-        if file_rows > 0 and (file_q / file_rows) > max_quarantine_rate:
+        # Per-file quarantine threshold gate (§9 #11):
+        # Skip % gate on tiny files (<50 rows) where 1 normal junk row looks like 20-100%.
+        rate_exceeded = file_rows >= MIN_ROWS_FOR_RATE_GATE and (file_q / file_rows) > max_quarantine_rate
+        if rate_exceeded:
             logger.warning(
-                "HOLD FILE %s: quarantine rate %.1f%% exceeds %.1f%%",
+                "HOLD FILE %s: %d/%d rows quarantined (%.1f%%)",
                 bronze_key,
+                file_q,
+                file_rows,
                 100.0 * file_q / file_rows,
-                100.0 * max_quarantine_rate,
             )
             held_files.append(bronze_key)
             continue

@@ -14,7 +14,7 @@ def test_tag_map_has_all_36_cart_tags():
     assert len(tag_map) == 36
     assert tag_map["FITC_A1.DiffFlow"] == ("FITC-A1", "flow")
     assert tag_map["PLT1.LA.FITC1.FLOW_MLMIN"] == ("FITC-A1", "flow")
-    assert tag_map["PLT1.LC.FITC2.STEP_IDX"] == ("FITC-C2", "step")
+    assert tag_map["PLT1.LC.FITC2.STEP"] == ("FITC-C2", "step")
 
 
 def test_clean_signals_keeps_zero_flags_d011_and_quarantines_unknown_tag():
@@ -22,7 +22,7 @@ def test_clean_signals_keeps_zero_flags_d011_and_quarantines_unknown_tag():
     ts = "2025-10-05T06:30:45.000Z"
     raw = pd.DataFrame([
         # Step 1300 Questionable while flow & pressure are Good -> D-011 flag = True!
-        {"timestamp": ts, "tag": "PLT1.LA.FITC1.STEP_IDX", "value": "1300", "quality": "Questionable", "drop_date": "2025-10-05", "version": "1"},
+        {"timestamp": ts, "tag": "PLT1.LA.FITC1.STEP", "value": "1300", "quality": "Questionable", "drop_date": "2025-10-05", "version": "1"},
         {"timestamp": ts, "tag": "PLT1.LA.FITC1.FLOW_MLMIN", "value": "0.0", "quality": "Good", "drop_date": "2025-10-05", "version": "1"},
         {"timestamp": ts, "tag": "PLT1.LA.FITC1.PRES_MBAR", "value": "2500.0", "quality": "Good", "drop_date": "2025-10-05", "version": "1"},
         # Unknown tag -> QUARANTINE
