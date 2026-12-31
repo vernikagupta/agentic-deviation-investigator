@@ -242,3 +242,92 @@ Locations: carts, Tyvek robots (TRR), stoppering (VAC), fillers, autoclaves (AC0
 | 9 | **B2:** 26 Oct 2025 CM "readings high?" → "visual chk ok, no action"; 15 Nov 2025 CM "PUPSIT fail - leak chk" → "Inlet seal flattened. Rplcd seal kit" | 2 WOs | – (root cause of B2 failure; early warning missed) |
 | 10 | **AC-02:** 1 Apr 2026 PM "no abn"; 4 Apr 2026 CM "temp overshoot alarms" → "Rplcd temp probe, retuned ctrl" | 2 WOs | – (root cause of the autoclave overheating) |
 | 11 | **A2:** 28 Sep 2026 CM "IT fail FITC" → "seal worn, rplcd seal kit" (`LEAK`) | 1 WO | – (root cause of the A2 warnings) |
+
+## qms/deviations.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one version of a deviation. `Open` arrives 1–5 days after opening (with an initial assessment),
+then `Closed` (with the confirmed root cause). Current + `_history` tables (D-017).
+**Rows:** 96 in 55 drops = **49 deviations** (47 Open → Closed, 2 still Open on 24 and 26 Sep 2026).
+All are "Filter integrity test failure – PUPSIT failed all attempts".
+
+### The initial assessment is wrong every time (problem 2 of the problem statement)
+
+| Confirmed root cause (Closed) | Deviations | Lines | Opened | Initial assessment |
+|---|---|---|---|---|
+| Autoclave temperature overshoot damaged membranes (probe replaced) | 26 | B 14, C 12 | 31 Mar – 3 Apr 2026 | "PUPSIT failure after sterilization; investigation pending" |
+| Filter capsule lot defect confirmed by supplier | 20 | A 7, C 13 | 16 – 28 Jan 2026 | "Possible cart leak or assembly error" ✗ |
+| Gas leak at cart inlet manifold, worn inlet seal (cart B2) | 1 | B | 13 Nov 2025 | "Suspect filter capsule lot quality" ✗ |
+| Still open (24, 26 Sep 2026) | 2 | – | Sep 2026 | "Suspect filter capsule lot quality" (CMMS 28 Sep: A2 seal worn) ✗ |
+
+The Jan 2026 bad lot also explains cart A2's post-use failure on 20 Jan 2026 (post_use_tests #10).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | One header format; no duplicates; every Open row has a later Closed row except 2 | 96 | key `deviation_id`; Closed > Open, then latest `record_updated_at` |
+| 2 | Open rows arrive 1–5 days after `opened_at` | 49 | `available_from` = arrival time; "as of" queries use `_history` |
+| 3 | All times ISO UTC; `closed_at` never before `opened_at` | 96 | parse as UTC; close before open → quarantine |
+| 4 | `equipment` blank in 26 rows (13 deviations); cart written 4 ways otherwise | 96 | blank = missing; map via equipment_master |
+| 5 | `batch_id` blank in 18 rows (9 deviations); all given batch IDs exist in MES | 96 | blank = missing |
+| 6 | Deviation ID year always matches `opened_at` year | 96 | – |
+| 7 | `category` and `short_description` are the same for every row | 96 | keep |
+
+## line/tyvek_removal_alarms.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one alarm from the Tyvek removal robot (removes lid and liner from each tub).
+**Rows:** 13,419 in 719 drops. `TRR-101 LID_NOT_REMOVED` 6,436 · `TRR-102 LINER_TEAR` 3,975 · `TRR-103 CUP_VACUUM_LOW` 3,008.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | Code and text in one field ("TRR-101 LID_NOT_REMOVED") | 13,419 | split into `alarm_code` + `alarm_text` |
+| 2 | Line written "A" (MES uses "LINE-A"); robot always matches the line (TRR-A on A) | 13,419 | `line` = "LINE-A"; mismatch → quarantine |
+| 3 | No duplicates; 2 pairs share robot + second but are different tubs | 4 | key `robot_id` + `alarm_time_utc` + `tub_id` + `alarm_code` |
+| 4 | Times ISO UTC; none late | 13,419 | parse as UTC |
+| 5 | `cleared_after_min` 1.0–10.0 (median 2.6) | 13,419 | float |
+| 6 | Every `batch_id` exists in MES; `tub_id` contains its batch number | 13,419 | keep as text |
+| 7 | **TRR-A spike, 21 Apr – 4 May 2025: ~200 `CUP_VACUUM_LOW` a week (normally 5–20); April total 641 vs ~180** | ~400 | – (station problem; CMMS 3 May 2025 CM "lid removal alarms freq") |
+
+## line/filling_checks.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one fill weight on one needle, every 30 min (10 needles per filler).
+**Rows:** 629,950 in 719 drops. Target 1,020 mg (1.0 mL products) or 510 mg (PRD-412, 0.5 mL). Tolerance ±2%.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | Line written "A"; filler always matches the line | 629,950 | `line` = "LINE-A"; mismatch → quarantine |
+| 2 | No duplicates by filler + time + needle | 0 | key `filler_id` + `check_time_utc` + `needle` |
+| 3 | `fill_weight_mg` blank in 3,201 rows (0.5%) | 3,201 | keep the row, weight missing, `fill_weight_missing` = True |
+| 4 | Target always matches the product (PRD-412 = 510 mg, all others 1,020 mg) | 629,950 | float; pass/fail ±2% in Gold |
+| 5 | Weight within ±2% except 195 rows; deviation −3.7% to +2.2% | 195 | keep; out-of-tolerance flag in Gold |
+| 6 | **FILLER-B needle 7 under-fills from 29 Oct to 10 Nov 2025 (daily mean drifting to −2.75%), 187 of the 195 out-of-tolerance rows** | 187 | – (station problem; CMMS 11 Nov 2025 CM "N7 low fill wt") |
+
+## line/stoppering_checks.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** vacuum level and plunger depth at one stoppering station, every 30 min (2 stations per line).
+**Rows:** 125,990 in 719 drops. Limits: vacuum ≤ 150 mbar abs; depth 7.5–8.5 mm.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | Line written "A"; pump always matches the line; stations ST-1, ST-2 | 125,990 | `line` = "LINE-A"; mismatch → quarantine |
+| 2 | No duplicates by pump + station + time | 0 | key `vacuum_pump` + `station` + `check_time_utc` |
+| 3 | Vacuum 60–188 mbar (median 90); depth 6.99–8.80 mm (median 8.00); no blanks | 125,990 | float; limits checked in Gold |
+| 4 | **VAC-A vacuum rises from ~90 to ~160 mbar, 15–27 Aug 2026; above 150 at both stations 21–27 Aug (278 rows, all of the vacuum readings above 150)** | 278 | – (station problem; CMMS 9 Aug PM "PM" with no finding, then 28 Aug "Vac pump service") |
+| 5 | Plunger depth outside 7.5–8.5 mm in 58 rows: 53 on VAC-A during the episode (15–28 Aug 2026; weak vacuum seats stoppers wrongly), 5 single scattered readings | 58 | – |
+
+## environment/room_conditions.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** hourly room temperature and humidity for one line.
+**Rows:** 52,016 in 731 drops (17,326–17,355 per line; 17,544 expected → 189–218 hours missing per line, ~1.2%).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | **Line C in °F, Lines A and B in °C** (always) | 17,326 | `temperature_c` = (F − 32) × 5/9; keep raw value + unit |
+| 2 | No duplicates by line + hour; all times on the hour, UTC | 0 | key `line` + `timestamp_utc` |
+| 3 | ~1.2% of hours missing per line (616 in total) | 616 | do not fill in Silver (a gap is information) |
+| 4 | Median 21.0 °C on all lines; mild yearly cycle (~20.2 °C Jan, ~21.8 °C Jul) | 52,016 | – |
+| 5 | Humidity 28.2–55.8% (median 42) | 52,016 | float, must be 0–100 |
+| 6 | **Line A warm spell, 13–21 Jul 2026: up to 27.9 °C (192 hours above 24 °C)**, only Line A | 192 | – (likely the benign room temperature change, the red herring) |

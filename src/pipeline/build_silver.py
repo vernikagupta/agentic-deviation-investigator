@@ -50,6 +50,27 @@ from src.pipeline.silver_cmms_work_orders import (
     clean_cmms_work_orders,
     dedupe_cmms_work_orders,
 )
+from src.pipeline.silver_filling_checks import (
+    clean_filling_checks,
+    dedupe_filling_checks,
+)
+from src.pipeline.silver_qms_deviations import (
+    build_qms_history,
+    clean_qms_deviations,
+    dedupe_qms_deviations,
+)
+from src.pipeline.silver_room_conditions import (
+    clean_room_conditions,
+    dedupe_room_conditions,
+)
+from src.pipeline.silver_stoppering_checks import (
+    clean_stoppering_checks,
+    dedupe_stoppering_checks,
+)
+from src.pipeline.silver_tyvek_alarms import (
+    clean_tyvek_alarms,
+    dedupe_tyvek_alarms,
+)
 from src.pipeline.silver_erp_movements import (
     check_unmatched_reversals,
     clean_erp_movements,
@@ -122,6 +143,27 @@ FILE_LEVEL_RULE_IDS = {
     "SIG-TAG-UNKNOWN",
     "SIG-PARSE-TS",
     "SIG-PARSE-VAL",
+    "QMS-NO-ID",
+    "QMS-PARSE-TS",
+    "QMS-CLOSED-BEFORE-OPEN",
+    "QMS-LINE",
+    "QMS-EQ-UNKNOWN",
+    "TRR-PARSE-TS",
+    "TRR-LINE",
+    "TRR-LINE-ROBOT",
+    "TRR-NO-CODE",
+    "TRR-PARSE-NUM",
+    "FIL-PARSE-TS",
+    "FIL-LINE",
+    "FIL-NEEDLE",
+    "FIL-PARSE-NUM",
+    "STP-PARSE-TS",
+    "STP-LINE",
+    "STP-PARSE-NUM",
+    "ENV-PARSE-TS",
+    "ENV-LINE",
+    "ENV-UNIT",
+    "ENV-PARSE-NUM",
 }
 
 
@@ -732,6 +774,62 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             clean_fn=clean_cmms_work_orders,
             dedupe_fn=dedupe_cmms_work_orders,
             history_fn=build_cmms_history,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="qms_deviations",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/qms/deviations/",
+            key_cols=["deviation_id"],
+            clean_fn=lambda df: clean_qms_deviations(df, cart_map),
+            dedupe_fn=dedupe_qms_deviations,
+            history_fn=build_qms_history,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="line_tyvek_removal_alarms",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/line/tyvek_removal_alarms/",
+            key_cols=["robot_id", "alarm_time_utc", "tub_id", "alarm_code"],
+            clean_fn=clean_tyvek_alarms,
+            dedupe_fn=dedupe_tyvek_alarms,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="line_filling_checks",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/line/filling_checks/",
+            key_cols=["filler_id", "check_time_utc", "needle"],
+            clean_fn=clean_filling_checks,
+            dedupe_fn=dedupe_filling_checks,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="line_stoppering_checks",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/line/stoppering_checks/",
+            key_cols=["vacuum_pump", "station", "check_time_utc"],
+            clean_fn=clean_stoppering_checks,
+            dedupe_fn=dedupe_stoppering_checks,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="environment_room_conditions",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/environment/room_conditions/",
+            key_cols=["line", "timestamp_utc"],
+            clean_fn=clean_room_conditions,
+            dedupe_fn=dedupe_room_conditions,
         )
     )
     return results
