@@ -167,3 +167,14 @@ One entry per major decision: what we chose, what else we considered, why.
   states into past investigations); C) history table only (easy to forget filtering to the latest version).
 - **Why:** satisfies the fixed GMP "as of" requirement without slowing down or complicating normal queries.
   Full design: `docs/SILVER_DESIGN.md` section 7.
+
+## D-018 Gold has one table per question grain (4 tables), built as a full rebuild
+- **Chosen (31 Dec 2026, Vernika asked to build the 4 proposed tables):** `gold_assemblies` (one row per
+  filter assembly, with summary columns from every other system), `gold_batches`, `gold_station_daily`
+  (long format: station, day, metric) and `gold_events` (timeline with `available_from`). Rebuilt in full
+  each run and published by switching `_current.json` only after all 4 tables pass their gates.
+- **Considered:** one big table with everything joined (rejected: fan-out doubles counts, mixed grains, and
+  one row cannot hold two versions of a deviation for "as of"); one Gold table per source (that is Silver).
+- **Why:** each table matches one question, counts stay correct, and the cross-system rules (batch and
+  autoclave matching, ERP netting, limits) live in one place. Batch matching validated against ERP filter
+  counts for 1,373 / 1,373 batches. Full design: `docs/GOLD_DESIGN.md`.
