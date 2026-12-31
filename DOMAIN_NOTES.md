@@ -221,9 +221,52 @@ ERP records **which materials, and which lot of each, were used for each batch**
 - An investigation asks "do failures cluster on one **filter lot**?" (a bad lot) or on one **cart** (a worn seal).
 - Only ERP can answer which lot was in which batch. So a blank or wrong lot in ERP directly damages the investigation.
 
-## 9. Source systems
+## 9. Autoclave (steam sterilisation)
+An autoclave is a large **steel chamber that sterilises things with hot, pressurised steam**. Hospitals use the same kind of machine to sterilise surgical instruments.
+
+### How it works
+1. The filter assemblies are put inside, and the door is locked.
+2. The air is removed, and **steam** is pumped in under pressure.
+3. It's held at **121–124 °C for at least 30 minutes**. That kills all bacteria and spores.
+4. The steam is removed, and the load is cooled and dried.
+5. The whole cycle takes about 4 hours.
+
+### Why steam under pressure
+- At normal pressure, water boils at 100 °C, which isn't hot enough to kill spores.
+- Under pressure, steam gets to 121 °C and above.
+
+### In your plant
+- **AC-01:** sterilises filters for Line A.
+- **AC-02:** sterilises filters for Lines B and C.
+- It records each cycle: start, end, highest temperature and hold time (`autoclave/cycles.csv`).
+
+## 10. Cart alarms (FIT cart control system)
+A **cart alarm** is a warning message that the **FIT cart's own control system** raises when something isn't normal while running an integrity test (one row = time, cart, code, text).
+
+To test the filter at **2,500 mbar**, the cart depends on a steady **air supply** from the plant and **tight connections** (seals, tubing) between the cart and the filter.
+
+### The 4 alarms in our data
+
+| Code | Text | Meaning in plain words | What it usually points to |
+|---|---|---|---|
+| A-101 | Low supply air pressure (transient) | The plant's air supply dipped briefly. The test usually carries on | The plant air system, not the cart |
+| A-990 | Test aborted – supply pressure unstable | Pressure wasn't steady enough, so the cart **stopped the test** (repeat needed, attempts + 1) | Air supply; causes aborted tests |
+| A-210 | Pressure decay high during stabilization | Pressure **dropped too fast** while holding steady before measuring | **A leak**: worn cart seal, loose connection, or incomplete wetting |
+| A-205 | Pressure stability warning | Pressure moved more than normal | Mild early sign of the same problems |
+
+### Why it matters for investigations
+- **Many A-210 alarms on one cart** → points to **that cart** (e.g., worn seal), not the filter lot.
+- **A-101 / A-990 on several carts at the same time** → points to the **plant air supply**, a shared cause.
+- Alarms just before a failed test are citable evidence for the agent (e.g., *"cart B1 raised 3 A-210 alarms in the week before the PUPSIT failure"*).
+
+### Rule to remember
+- **Supply alarms (`A-101`, `A-990`):** the plant's air supply (dipped or unstable enough to abort). Often hits **several carts at the same time**.
+- **Decay and stability alarms (`A-210`, `A-205`):** during stabilization the supply is **closed off**, so pressure dropping too fast means **gas is escaping** (worn seal, loose connection, or incomplete wetting) — **not** a supply problem. Usually **one cart, repeating**.
+- There is no "pressure rising too high" alarm in our data.
+
+## 11. Source systems
 See `DATA_OVERVIEW.md` (9 source systems, delivery and recording frequency).
 
-## 10. References
+## 12. References
 - Video, PFS filling machine with 2 robots (same process as this line: Tyvek removal, filling,
   stoppering): https://www.youtube.com/watch?v=-qN8DD8A3Do
