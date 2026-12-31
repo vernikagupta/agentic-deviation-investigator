@@ -154,3 +154,56 @@ Notebook: none (checked with scripts, 31 Dec 2026)
 **The 2 important findings:**
 1. **The "used before received" mystery is solved.** All 60 of those postings (30 issues + 30 reversals) are wrong-lot postings that were reversed later. ERP sometimes posts a wrong lot, reverses it 1–2 days later, then posts the correct one. All 50 reversals follow that pattern. Once reversals are subtracted, no impossible lots remain.
 2. **ERP doesn't say which cart got which filter.** A batch has 2 filter rows (cart 1 and cart 2), but no cart column. So Gold can link a lot to a batch, but not to a specific assembly. And 43% of filter issues have a blank lot, so for many batches the lot is unknown — the agent must say **"lot unknown"**, never guess.
+
+---
+
+## autoclave/cycles.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one steam sterilisation cycle. Normally the 2 filter assemblies of a line together (`x2`);
+a replacement assembly alone (`x1`). Spec: 121–124 °C, hold ≥ 30 min (`spec_limits.yaml`, DOMAIN_NOTES).
+**Rows:** 1,403 cycles in 686 drops. `AC-01` 461 cycles (Line A only), `AC-02` 942 (Lines B and C).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | One header format; no duplicates; `cycle_id` unique | 1,403 | key `cycle_id` |
+| 2 | Times ISO UTC with `Z`, all parse | 1,403 | parse as UTC |
+| 3 | Cycle length 3.6–4.4 h (median 3.9 h), matching DOMAIN_NOTES (3.5–4 h) | 1,403 | – |
+| 4 | Late rows: 231 arrive the next day | 231 | accept past dates |
+| 5 | `cycle_result` always `COMPLETE`, even for cycles out of spec (#7, #8) | 1,403 | keep, but never use it as pass/fail; Gold checks temperature and hold against the limits |
+| 6 | Hold time 30.0–49.6 min; none below 30 | 1,403 | convert to float |
+| 7 | **AC-02 overheating, 30 Mar – 2 Apr 2026: 22 cycles at 127.1–129.4 °C with hold 40.5–49.6 min (Lines B and C).** Same week as 7 of the 13 cancelled batches (MES #6). Pre-IT normal / PUPSIT high points to the autoclave (DOMAIN_NOTES) | 22 | keep; likely investigation scenario. Out-of-spec flag in Gold (limits in config) |
+| 8 | 6 cycles slightly below 121 °C (120.73–120.99): Nov 2024, Feb 2025, Mar 2025, Jan 2026, Mar 2026, Jun 2026 | 6 | keep; out-of-spec flag in Gold |
+| 9 | `load_description` blank in 290 cycles (21%), all months, both autoclaves (AC-01 112, AC-02 178) | 290 | line = missing; for AC-01 set line A (it only serves Line A); for AC-02 leave missing, Gold matches by time |
+| 10 | `load_description` values: "Line X filter assemblies x2" or "x1" (x1: A 4, B 7, C 12 = replacement assemblies) | 1,113 | parse into `line` and `assemblies_in_load` (2 or 1) |
+| 11 | `cycle_id` numbers: AC-01 00001–00461; AC-02 00462–01403, with Line B and Line C in separate number blocks | 1,403 | do not use the number to infer the line (not documented) |
+
+**What happened (AC-02 overheating, 30 Mar – 2 Apr 2026):**
+- **Machine:** autoclave **AC-02** (serves both **Line B** and **Line C**; Line A uses AC-01, which was normal).
+- **What went wrong:** **22 cycles** ran too hot (**127–129 °C**, limit 121–124 °C) for too long (**40–50 min**, normal ~31 min) — yet every one still recorded `cycle_result = COMPLETE`.
+- **Effect:** Pre-IT (OK) → autoclave (overheated) → PUPSIT (fails). That week, **7 batches were cancelled** for filter integrity failures. The root cause is the machine (AC-02), not a cart or filter lot.
+
+---
+
+## historian/cart_alarms.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one alarm raised by a FIT cart's control system during a test.
+**Rows:** 845 in 499 drops (file only on days with an alarm).
+**Codes:** A-101 "Low supply air pressure (transient)" 584 · A-990 "Test aborted - supply pressure unstable" 120 ·
+A-210 "Pressure decay high during stabilization" 109 · A-205 "Pressure stability warning" 32.
+Supply alarms (A-101, A-990) point to the plant air supply; decay/stability alarms (A-210, A-205) point to that
+cart's seals, connections or wetting.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | One header format; no blanks; no duplicates (exact, or by cart + time) | 845 | key `equipment_id` + `alarm_time_utc` + `alarm_code` |
+| 2 | Cart written 4 ways (`B1`, `FITC_B1`, `FITC-B1`, `Cart B1`) | 845 | map to `equipment_id` via equipment_master |
+| 3 | Times ISO UTC with `Z`; none late (all in the drop of their day) | 845 | parse as UTC; still accept past dates |
+| 4 | Each code always has the same text (4 codes, 4 texts) | 845 | keep both; unknown code later → keep row + WARNING |
+| 5 | A-101 and A-990 spread evenly over all 6 carts (87–106 and 13–27 per cart); never on ≥ 3 carts in the same hour | 704 | – (background noise; a multi-cart burst later = plant air problem) |
+| 6 | A-210 on all carts (14–24 each) and all months; no cart stands out | 109 | – |
+| 7 | **A-205 only on 2 carts, in bursts: B2 23 Oct – 13 Nov 2025 (13); A2 5–26 Sep 2026 (19)** | 32 | keep |
+| 8 | **B2's A-205 burst starts ~2 weeks before B2's post-use failure on 9 Nov 2025 (4.612)** → an early warning sign | 13 | – (detection scenario) |
+| 9 | A2's A-205 burst is at the end of the data, with no failure yet → an emerging problem | 19 | – (early detection scenario) |
+| 10 | A2's post-use failure on 20 Jan 2026 had no A-205 warnings before it → a different cause | – | – (check CMMS/QMS later) |
