@@ -45,6 +45,11 @@ from src.pipeline.silver_cart_alarms import (
     clean_cart_alarms,
     dedupe_cart_alarms,
 )
+from src.pipeline.silver_cmms_work_orders import (
+    build_cmms_history,
+    clean_cmms_work_orders,
+    dedupe_cmms_work_orders,
+)
 from src.pipeline.silver_erp_movements import (
     check_unmatched_reversals,
     clean_erp_movements,
@@ -96,6 +101,9 @@ FILE_LEVEL_RULE_IDS = {
     "CAL-EQ-UNKNOWN",
     "CAL-PARSE-TS",
     "CAL-NO-CODE",
+    "WO-NO-ID",
+    "WO-PARSE-DATE",
+    "WO-LOC-UNKNOWN",
     "ERP-NO-ID",
     "ERP-MOVE-TYPE",
     "ERP-PARSE-NUM",
@@ -712,6 +720,18 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             key_cols=["equipment_id", "alarm_time_utc", "alarm_code"],
             clean_fn=lambda df: clean_cart_alarms(df, cart_map),
             dedupe_fn=dedupe_cart_alarms,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="cmms_work_orders",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/cmms/work_orders/",
+            key_cols=["wonum"],
+            clean_fn=clean_cmms_work_orders,
+            dedupe_fn=dedupe_cmms_work_orders,
+            history_fn=build_cmms_history,
         )
     )
     return results
