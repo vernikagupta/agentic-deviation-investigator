@@ -3,10 +3,10 @@
 This package implements the Medallion ETL pipeline for GMP manufacturing data:
 
 ```text
-Local Drops ──► Landing (raw S3) ──► Bronze (typed-as-text Parquet) ──► Silver (clean, deduplicated) ──► Gold (cross-system joins, planned)
+Local Drops ──► Landing (raw S3) ──► Bronze (typed-as-text Parquet) ──► Silver (clean, deduplicated) ──► Gold (cross-system business rules)
 ```
 
-For full architectural rationale, see [`docs/LANDING_DESIGN.md`](../../docs/LANDING_DESIGN.md), [`docs/BRONZE_DESIGN.md`](../../docs/BRONZE_DESIGN.md), and [`docs/SILVER_DESIGN.md`](../../docs/SILVER_DESIGN.md).
+For full architectural rationale, see [`docs/LANDING_DESIGN.md`](../../docs/LANDING_DESIGN.md), [`docs/BRONZE_DESIGN.md`](../../docs/BRONZE_DESIGN.md), and [`docs/SILVER_DESIGN.md`](../../docs/SILVER_DESIGN.md), and [`docs/GOLD_DESIGN.md`](../../docs/GOLD_DESIGN.md).
 
 ---
 
@@ -151,6 +151,9 @@ python -m src.pipeline.build_bronze
 
 # Run Silver build
 python -m src.pipeline.build_silver
+
+# Run Gold build (after Silver; full rebuild of the 4 Gold tables)
+python -m src.pipeline.build_gold
 ```
 
 ---

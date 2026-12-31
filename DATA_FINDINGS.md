@@ -172,7 +172,7 @@ a replacement assembly alone (`x1`). Spec: 121–124 °C, hold ≥ 30 min (`spec
 | 4 | Late rows: 231 arrive the next day | 231 | accept past dates |
 | 5 | `cycle_result` always `COMPLETE`, even for cycles out of spec (#7, #8) | 1,403 | keep, but never use it as pass/fail; Gold checks temperature and hold against the limits |
 | 6 | Hold time 30.0–49.6 min; none below 30 | 1,403 | convert to float |
-| 7 | **AC-02 overheating, 30 Mar – 2 Apr 2026: 22 cycles at 127.1–129.4 °C with hold 40.5–49.6 min (Lines B and C).** Same week as 7 of the 13 cancelled batches (MES #6). Pre-IT normal / PUPSIT high points to the autoclave (DOMAIN_NOTES) | 22 | keep; likely investigation scenario. Out-of-spec flag in Gold (limits in config) |
+| 7 | **AC-02 overheating, 30 Mar – 2 Apr 2026: 20 cycles at 127.1–129.4 °C with hold 40.5–49.6 min (Lines B and C).** Same week as 7 of the 13 cancelled batches (MES #6). Pre-IT normal / PUPSIT high points to the autoclave (DOMAIN_NOTES) | 20 | keep; likely investigation scenario. Out-of-spec flag in Gold (limits in config) |
 | 8 | 6 cycles slightly below 121 °C (120.73–120.99): Nov 2024, Feb 2025, Mar 2025, Jan 2026, Mar 2026, Jun 2026 | 6 | keep; out-of-spec flag in Gold |
 | 9 | `load_description` blank in 290 cycles (21%), all months, both autoclaves (AC-01 112, AC-02 178) | 290 | line = missing; for AC-01 set line A (it only serves Line A); for AC-02 leave missing, Gold matches by time |
 | 10 | `load_description` values: "Line X filter assemblies x2" or "x1" (x1: A 4, B 7, C 12 = replacement assemblies) | 1,113 | parse into `line` and `assemblies_in_load` (2 or 1) |
@@ -180,7 +180,7 @@ a replacement assembly alone (`x1`). Spec: 121–124 °C, hold ≥ 30 min (`spec
 
 **What happened (AC-02 overheating, 30 Mar – 2 Apr 2026):**
 - **Machine:** autoclave **AC-02** (serves both **Line B** and **Line C**; Line A uses AC-01, which was normal).
-- **What went wrong:** **22 cycles** ran too hot (**127–129 °C**, limit 121–124 °C) for too long (**40–50 min**, normal ~31 min) — yet every one still recorded `cycle_result = COMPLETE`.
+- **What went wrong:** **20 cycles** ran too hot (**127–129 °C**, limit 121–124 °C) for too long (**40–50 min**, normal ~31 min) — yet every one still recorded `cycle_result = COMPLETE`.
 - **Effect:** Pre-IT (OK) → autoclave (overheated) → PUPSIT (fails). That week, **7 batches were cancelled** for filter integrity failures. The root cause is the machine (AC-02), not a cart or filter lot.
 
 ---
