@@ -41,6 +41,10 @@ from src.pipeline.silver_autoclave_cycles import (
     clean_autoclave_cycles,
     dedupe_autoclave_cycles,
 )
+from src.pipeline.silver_cart_alarms import (
+    clean_cart_alarms,
+    dedupe_cart_alarms,
+)
 from src.pipeline.silver_erp_movements import (
     check_unmatched_reversals,
     clean_erp_movements,
@@ -89,6 +93,9 @@ FILE_LEVEL_RULE_IDS = {
     "AC-LOAD-TEXT",
     "ASM-PARSE-NUM",
     "ASM-PARSE-TS",
+    "CAL-EQ-UNKNOWN",
+    "CAL-PARSE-TS",
+    "CAL-NO-CODE",
     "ERP-NO-ID",
     "ERP-MOVE-TYPE",
     "ERP-PARSE-NUM",
@@ -694,6 +701,17 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             key_cols=["cycle_id"],
             clean_fn=clean_autoclave_cycles,
             dedupe_fn=dedupe_autoclave_cycles,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="historian_cart_alarms",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/historian/cart_alarms/",
+            key_cols=["equipment_id", "alarm_time_utc", "alarm_code"],
+            clean_fn=lambda df: clean_cart_alarms(df, cart_map),
+            dedupe_fn=dedupe_cart_alarms,
         )
     )
     return results

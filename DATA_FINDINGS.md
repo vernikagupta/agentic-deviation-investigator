@@ -207,3 +207,38 @@ cart's seals, connections or wetting.
 | 8 | **B2's A-205 burst starts ~2 weeks before B2's post-use failure on 9 Nov 2025 (4.612)** → an early warning sign | 13 | – (detection scenario) |
 | 9 | A2's A-205 burst is at the end of the data, with no failure yet → an emerging problem | 19 | – (early detection scenario) |
 | 10 | A2's post-use failure on 20 Jan 2026 had no A-205 warnings before it → a different cause | – | – (check CMMS/QMS later) |
+
+---
+
+## cmms/work_orders.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one version of one maintenance work order (`WAPPR` at creation, then `COMP` at completion with notes).
+**Rows:** 533 rows = 267 work orders (current + `_history` tables required per **D-017**).
+
+### The 3 stories confirmed by CMMS
+
+| Problem found earlier | What CMMS shows | Root cause |
+|---|---|---|
+| B2 warnings from 23 Oct, post-use failure on 9 Nov 2025 | 26 Oct: *"Operator reports higher flow values. Visual check OK, no action."* → 15 Nov: *"Leak at inlet manifold. Inlet seal flattened. Replaced seal kit, leak test passed."* | Worn inlet seal on cart B2 (early warning reported and missed — Problem 1) |
+| AC-02 overheating, 30 Mar – 2 Apr 2026 | 1 Apr: routine maintenance, *"no abnormality"*. → 4 Apr: *"Chamber temp overshooting. Replaced temperature probe, retuned controller."* | Faulty temperature probe in AC-02 |
+| A2 warnings in Sep 2026 | 28 Sep: *"Leak found inlet side, seal worn. Replaced seal kit."* | Worn seal on cart A2 (fixed at the end of the data) |
+
+### Key data findings
+**Work types:** `PM` 275 (preventive, e.g., "Annual seal kit"), `PMCAL` 140 (calibration), `CM` 98 (corrective), `SA` 20 (unclear).
+**Rows:** 533 in 358 drops = **267 work orders** (266 with both rows, 1 still open: `703739`, `WAPPR` on `2026-09-30`).
+Locations: carts, Tyvek robots (TRR), stoppering (VAC), fillers, autoclaves (AC01, AC02).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | 2 header formats: `failurecode` column added from 2026-02-19 | 533 | missing column = missing; blank `failurecode` before Feb 2026 = "not recorded", never "no failure" |
+| 2 | Each WO has `WAPPR` then `COMP` | 266 WOs | current table (latest by `statusdate`/status) + `_history` (D-017), `available_from` = arrival |
+| 3 | **Times are IST (UTC+5:30)** | 533 | convert to UTC |
+| 4 | 2 date formats: `YYYY-MM-DD HH:MM:SS` (ISO) and `DD/MM/YYYY HH:MM AM/PM` (day first, e.g. 22/10/2024) | ~29% non-ISO | parse both; day first |
+| 5 | 9 `statusdate` values truncated to `MM:SS.0` (all on COMP rows) | 9 | set to missing + flag; use `actfinish` for those |
+| 6 | Legacy cart locations `PLT1-LX-FITC-0n` until 2025-07-27, then `PLT1-LX-FITCn`. Only these 6 are missing from equipment_master | ~90 | map `FITC-0n` → `FITCn`, then to `equipment_id` via `cmms_location`; unknown → quarantine |
+| 7 | `longdescription` is HTML, terse, with abbreviations (LT = leak test, rplcd = replaced, chk = check) | 266 | keep raw + add `notes_text` with HTML stripped; don't expand abbreviations in Silver |
+| 8 | `SA` work type: 20 rows, unrelated descriptions; meaning unknown | 20 | keep as is |
+| 9 | **B2:** 26 Oct 2025 CM "readings high?" → "visual chk ok, no action"; 15 Nov 2025 CM "PUPSIT fail - leak chk" → "Inlet seal flattened. Rplcd seal kit" | 2 WOs | – (root cause of B2 failure; early warning missed) |
+| 10 | **AC-02:** 1 Apr 2026 PM "no abn"; 4 Apr 2026 CM "temp overshoot alarms" → "Rplcd temp probe, retuned ctrl" | 2 WOs | – (root cause of the autoclave overheating) |
+| 11 | **A2:** 28 Sep 2026 CM "IT fail FITC" → "seal worn, rplcd seal kit" (`LEAK`) | 1 WO | – (root cause of the A2 warnings) |
