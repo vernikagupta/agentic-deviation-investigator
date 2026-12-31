@@ -96,3 +96,61 @@ Notebook: none (checked with scripts outside a notebook, 31 Dec 2026)
 | 9 | Attempts: 1 → 2,681 (max flow 4.493); 2 → 37 (all passed, max 3.622); 3 → 2 (both failed) | 2,720 | convert to int |
 | 10 | **2 failed post-use tests:** B2 on 9 Nov 2025, 4.612 mL/min; A2 on 20 Jan 2026, 4.547 mL/min. Both after 3 attempts, both on COMPLETED batches → product filled through a filter that failed afterwards | 2 | keep; pass/fail is decided in Gold (limit in config). Later: check QMS has a deviation for each |
 | 11 | Flow always present and numeric: 1.921–4.612 mL/min, median 3.124 | 2,720 | convert to float |
+
+---
+
+## qc/incoming_inspection.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one incoming filter lot. QC reviews the supplier's certificate (CoA), inspects the boxes
+visually and releases the lot. QC does **not** run its own integrity test, so a lot can pass QC and still be
+bad; the first plant test of each filter is the Pre-IT on the cart.
+**Rows:** 121 lots in 114 drops (1 lot per file, 2 lots in 7 files). Only material `FLT-CAP-0.2PES`
+(0.2 µm PES filter capsule). 2 vendors: `V-FLT-01` 60 lots, `V-FLT-02` 61 lots.
+
+**Bubble point (`coa_bubble_point_bar`):** the supplier's test before shipping. The membrane is wetted, then
+gas pressure is raised until gas pushes the liquid out of the largest pores and bubbles come through. That
+pressure is the bubble point. Bigger pores give way at lower pressure, so **higher = tighter filter**.
+Limit: **≥ 3.2 bar** (`spec_limits.yaml`, `filter_bubble_point_min_bar`). It checks the same thing as
+the cart's diffusion tests (membrane intact), but once per lot, at the supplier.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | File only on days a lot was inspected: every ~6 days on average (1–19 days apart) | 114 drops | missing file = no lot arrived; no alert |
+| 2 | Inspected the day after receipt (96 lots) or the same day (25) | 121 | keep `received_date` and `drop_date` separately |
+| 3 | One header format; no blank cells, no `-` | 121 | schema check still on |
+| 4 | No duplicates: `inspection_id` and `vendor_lot` are both unique | 0 | key `vendor_lot` (the ID other systems use); also check `inspection_id` unique |
+| 5 | `inspection_id` QCI-3003 to QCI-3123, no gaps, but **not in date order** (29 out of order) | 29 | never use the ID to sort by time; use `received_date` |
+| 6 | Lot number format changes: `VL1-1025` (received Oct 2024 – Jan 2026, 61 lots) and `VL1-1020Y2` with a `Y2` suffix (Sep 2025 – Sep 2026, 60 lots). No lot number repeats | 121 | keep as text, don't parse; don't strip `Y2` |
+| 7 | The digit after `VL` matches the vendor: `VL1-` = V-FLT-01, `VL2-` = V-FLT-02, always | 121 | check it in silver; a mismatch → quarantine "lot/vendor mismatch" |
+| 8 | Bubble point 3.32–3.79 bar (median 3.59); all ≥ 3.2. Same spread for both vendors. Lowest: VL2-0704 (3.32), VL1-0926 (3.38) | 121 | convert to float; |
+
+---
+
+## erp/material_movements.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one material posting to a batch. `261` = issue to the batch, `262` = reversal of a wrong issue.
+**Rows:** 5,622 in 698 drops. Filters 2,876 (2,826 issues + 50 reversals), syringes 1,373, stoppers 1,373.
+**Why it matters:** the only link from a batch to its filter lot (genealogy, GMP traceability).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | One header format; no duplicate rows; `document_no` unique | 5,622 | key `document_no` |
+| 2 | Every `batch_id` is in MES, and every real MES batch is in ERP. 1 `process_order` per batch and 1 batch per `process_order` | 1,373 batches | keep both IDs as text |
+| 3 | Syringe quantity = MES `tubs_processed` (1,373/1,373); stoppers = tubs × 160 (1,373/1,373) | 2,746 | convert quantity to int |
+| 4 | Quantity 0 for syringes and stoppers on the 13 CANCELLED batches | 26 | keep (real: nothing filled) |
+| 5 | Filter quantity: `261` always 1, `262` always −1. Reversals exist only for filters | 2,876 | check; any other value → quarantine "unexpected quantity" |
+| 6 | **Vendor lot blank on 1,212 of 2,826 filter issues (43%)**, the same for both vendors. Never blank on reversals | 1,212 | keep the row; lot = missing; add `vendor_lot_known` = False. Do not quarantine (it is real, the lot is unknown) |
+| 7 | **50 reversals = wrong-lot postings.** Each `262` has a matching earlier `261` (same batch + lot), 1–2 days before, and a re-post with a different lot after | 50 | keep all postings in Silver; netting (261 minus 262) is done in Gold |
+| 8 | **60 postings use a lot before QC received it (24–653 days)**. All 60 are wrong-lot postings that were reversed (#7). After netting, none remain | 60 | – (explains the QC finding) |
+| 9 | Filters per batch after netting: 2 for 1,350 batches; 3–4 for 10 COMPLETED and all 13 CANCELLED batches (replacement assemblies) | 1,373 | – (Gold: more than 2 filters = a replacement assembly) |
+| 10 | **No cart column**: the 2 filter rows of a batch don't say which cart each went to | – | Gold can link lot → batch, not lot → assembly |
+| 11 | Lot prefix matches vendor always (`VL1-` = V-FLT-01, `VL2-` = V-FLT-02); 1 vendor name per vendor code | 1,664 lots given | check; mismatch → quarantine "lot/vendor mismatch" |
+| 12 | `posting_date` is a **local (IST) date with no time**. It falls 1 day before to 2 days after the batch end (IST), because materials are issued around the batch, not at an exact moment | 5,622 | keep as a date column `posting_date_local`; never convert to UTC (there is no time); never match on it: join to MES by `batch_id` |
+| 13 | `step_text` has 2 forms: "Aseptic Filling - Main Isolator" (4,526) and "Main Isolator & Filler - Line X" (1,096). Each batch uses one form | 5,622 | keep as text; not used for matching |
+| 14 | Drop date = posting date or 1 day before it (IST date runs ahead of the UTC drop day) | 5,622 | – |
+
+**The 2 important findings:**
+1. **The "used before received" mystery is solved.** All 60 of those postings (30 issues + 30 reversals) are wrong-lot postings that were reversed later. ERP sometimes posts a wrong lot, reverses it 1–2 days later, then posts the correct one. All 50 reversals follow that pattern. Once reversals are subtracted, no impossible lots remain.
+2. **ERP doesn't say which cart got which filter.** A batch has 2 filter rows (cart 1 and cart 2), but no cart column. So Gold can link a lot to a batch, but not to a specific assembly. And 43% of filter issues have a blank lot, so for many batches the lot is unknown — the agent must say **"lot unknown"**, never guess.

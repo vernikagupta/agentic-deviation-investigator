@@ -39,7 +39,11 @@ Each step lists what happens and why. See `PROBLEM_STATEMENT.md` for the problem
   - So filters do not wear out. Equipment around them does (carts, sensors, autoclave).
 - **Assembly:** the capsule plus tubing and connectors. Built by the operator and connected to the test cart.
 - **Lots and suppliers:** filters come from two suppliers. Each delivery is a lot.
-  QC checks the supplier certificate at receipt. A lot can pass this check and still be defective.
+  QC checks the supplier certificate (CoA) and boxes visually at receipt — it does **not** run its own
+  integrity test, so a lot can pass QC and still be defective (the first plant test is Pre-IT on the cart).
+- **Bubble point (`coa_bubble_point_bar`):** the supplier's pre-shipment test. The membrane is wetted and
+  gas pressure is raised until bubbles push through the largest pores. Bigger pores give way at lower
+  pressure, so **higher = tighter filter**. Limit: **≥ 3.2 bar** (`filter_bubble_point_min_bar`).
 
 ## 3. The integrity test (diffusion method)
 - **Why:** a damaged membrane looks the same as a good one. The test is the only proof the filter is intact.
@@ -114,7 +118,10 @@ Each step lists what happens and why. See `PROBLEM_STATEMENT.md` for the problem
 ### After filling
 | Step | What | Why |
 |---|---|---|
-| 11. Post-use test | Integrity test after filtration. Limit ≤ 4.5 mL/min. | Proves the filter stayed intact during the whole filtration. If it fails, every syringe filled through that filter is at risk. |
+| 11. Post-use test | Integrity test after filtration. Limit ≤ 4.5 mL/min. | Proves the filter stayed intact during the whole filtration. If it fails on a `COMPLETED` batch, product was already filled through that filter (highest GMP risk). |
+
+- Only `COMPLETED` batches have post-use tests (`CANCELLED` batches were never used for filling).
+- The test ends **5–30 min before** MES `batch_end`.
 
 ### Timing
 Typical times per batch on one line. They vary from batch to batch.
@@ -188,9 +195,35 @@ and ruled in or out with evidence.
 - QA owns QMS. A deviation cannot be closed without QA approval.
 - Closed deviations are a record of past cases. The same failure can recur on another cart.
 
-## 8. Source systems
+## 8. ERP (material movements and genealogy)
+ERP records **which materials, and which lot of each, were used for each batch**.
+
+### The materials in a PFS batch (in our data)
+
+| Material | What it is | Quantity per batch | Example |
+|---|---|---|---|
+| Syringe 1 mL, nested 160/tub | The empty glass syringes, 160 per tub | number of **tubs** | 2,168 tubs |
+| Plunger stopper | The rubber stopper pushed in after filling | number of **stoppers** = tubs × 160 | 2,168 × 160 = 346,880 |
+| Filter capsule 0.2 µm | The sterilising filter on the FIT cart | **1 per cart = 2 per batch** (cart 1 and cart 2) | 2 rows |
+
+*(The drug product itself isn't in this ERP data. Only the components are.)*
+
+### What ERP is
+- The plant's **inventory and orders system**. It knows what's in the warehouse.
+- When material leaves the warehouse for a batch, ERP records an **issue** (`261`). Stock goes down, and the batch is recorded as having used that lot.
+- `process_order` is ERP's own number for the batch. `batch_id` links it to MES.
+
+### Why the plant records this (genealogy)
+- GMP requires **traceability**: for every batch, you must be able to say which lot of every component went into it.
+- Example: if the supplier warns that filter lot `VL1-1025` is defective, the plant uses ERP to find **every batch** that used it, and can recall them.
+
+### Why it matters for our agent
+- An investigation asks "do failures cluster on one **filter lot**?" (a bad lot) or on one **cart** (a worn seal).
+- Only ERP can answer which lot was in which batch. So a blank or wrong lot in ERP directly damages the investigation.
+
+## 9. Source systems
 See `DATA_OVERVIEW.md` (9 source systems, delivery and recording frequency).
 
-## 9. References
+## 10. References
 - Video, PFS filling machine with 2 robots (same process as this line: Tyvek removal, filling,
   stoppering): https://www.youtube.com/watch?v=-qN8DD8A3Do

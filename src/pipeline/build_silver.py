@@ -37,6 +37,11 @@ from src.pipeline.silver_assembly_summary import (
     dedupe_assemblies,
     load_cart_alias_map,
 )
+from src.pipeline.silver_erp_movements import (
+    check_unmatched_reversals,
+    clean_erp_movements,
+    dedupe_erp_movements,
+)
 from src.pipeline.silver_mes_batches import (
     build_mes_history,
     clean_mes_batches,
@@ -46,6 +51,11 @@ from src.pipeline.silver_mes_batches import (
 from src.pipeline.silver_post_use_tests import (
     clean_post_use_tests,
     dedupe_post_use_tests,
+)
+from src.pipeline.silver_qc_incoming import (
+    check_unique_inspection_id,
+    clean_qc_incoming,
+    dedupe_qc_incoming,
 )
 from src.pipeline.silver_test_signals import (
     clean_test_signals,
@@ -71,11 +81,21 @@ ROLLING_WINDOW_DAYS = 14  # WHY: smooths out tiny daily files (4-5 rows/day) ove
 FILE_LEVEL_RULE_IDS = {
     "ASM-PARSE-NUM",
     "ASM-PARSE-TS",
+    "ERP-NO-ID",
+    "ERP-MOVE-TYPE",
+    "ERP-PARSE-NUM",
+    "ERP-QTY",
+    "ERP-PARSE-DATE",
+    "ERP-LOT-VENDOR",
     "MES-PARSE-NUM",
     "MES-PARSE-TS",
     "PUT-EQ-UNKNOWN",
     "PUT-PARSE-NUM",
     "PUT-PARSE-TS",
+    "QCI-NO-LOT",
+    "QCI-LOT-VENDOR",
+    "QCI-PARSE-DATE",
+    "QCI-PARSE-NUM",
     "SIG-TAG-UNKNOWN",
     "SIG-PARSE-TS",
     "SIG-PARSE-VAL",
@@ -631,6 +651,30 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             key_cols=["equipment_id", "test_end_utc"],
             clean_fn=lambda df: clean_post_use_tests(df, cart_map),
             dedupe_fn=dedupe_post_use_tests,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="qc_incoming_inspection",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/qc/incoming_inspection/",
+            key_cols=["vendor_lot"],
+            clean_fn=clean_qc_incoming,
+            dedupe_fn=dedupe_qc_incoming,
+            extra_check_fn=check_unique_inspection_id,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="erp_material_movements",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/erp/material_movements/",
+            key_cols=["document_no"],
+            clean_fn=clean_erp_movements,
+            dedupe_fn=dedupe_erp_movements,
+            extra_check_fn=check_unmatched_reversals,
         )
     )
     return results
