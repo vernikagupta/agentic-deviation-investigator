@@ -74,3 +74,25 @@ the true one.
 | 10 | Gaps between batches on the same line: normal changeover 4–9 h (median ~7.3 h; 25% under 6 h, 75% under 9 h). 12 gaps > 24 h: year-end shutdown 145–176 h on all lines (ending 1 Jan 2025 and 1 Jan 2026), and 2 planned shutdowns per line of 50–78 h on different dates (one line at a time) | 1,370 gaps | an assembly in a normal changeover gap belongs to the **next** batch on that line; an assembly inside a shutdown gap is suspicious → flag |
 | 11 | The 2 extra missing drops (2025-02-06, 2025-04-20): no batch started or ended on those days → nothing to send, not data loss | 2 drops | a missing file is not always missing data; check for expected events before raising an alert |
 | 12 | No late records: every record arrives in the drop of the day it was written (`record_updated_at` date = drop date). Checked outside the notebook | 0 late | still accept past-dated records in silver (other files do arrive late) |
+
+---
+
+## historian/post_use_tests.csv
+Notebook: none (checked with scripts outside a notebook, 31 Dec 2026)
+
+**One row:** one post-use integrity test on one cart, after filtration. Limit ≤ 4.5 mL/min (DOMAIN_NOTES).
+**Rows:** 2,720 from 687 drops = **2 per COMPLETED batch** (cart 1 and cart 2 of the line) × 1,360.
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | File missing in 44 of 731 drops. 41: no batch ended that day. 3: the batch ended just after midnight and its tests ran before midnight, so they are in the previous day's file | 44 drops | a missing file is not missing data; no alert |
+| 2 | CANCELLED batches have no post-use test (the filter was never used for filling) | 0 for 13 batches | – (Gold: no post-use row expected for a cancelled batch) |
+| 3 | The test ends 5–30 min **before** the MES `batch_end` (median ~17 min). Every COMPLETED batch has its 2 tests in that window | 1,360 batches | – (Gold: match test to batch with a window that ends up to 30 min after the test, not "after batch_end") |
+| 4 | Cart written 4 ways: `A1` 1,503, `FITC_A1` 676, `Cart A1` 276, `FITC-A1` 265 | 2,720 | map to `equipment_id` via equipment_master |
+| 5 | One header format only (no 1 Oct 2025 change in this file) | – | schema check still on |
+| 6 | No duplicates, exact or by cart + time | 0 | key `equipment_id` + `test_end_utc` still enforced |
+| 7 | All times ISO UTC with `Z`; none unparseable; no local time zones | 0 issues | parse as UTC |
+| 8 | Late rows: 1–4 days after the test | 69 | accept past-dated rows |
+| 9 | Attempts: 1 → 2,681 (max flow 4.493); 2 → 37 (all passed, max 3.622); 3 → 2 (both failed) | 2,720 | convert to int |
+| 10 | **2 failed post-use tests:** B2 on 9 Nov 2025, 4.612 mL/min; A2 on 20 Jan 2026, 4.547 mL/min. Both after 3 attempts, both on COMPLETED batches → product filled through a filter that failed afterwards | 2 | keep; pass/fail is decided in Gold (limit in config). Later: check QMS has a deviation for each |
+| 11 | Flow always present and numeric: 1.921–4.612 mL/min, median 3.124 | 2,720 | convert to float |

@@ -43,6 +43,10 @@ from src.pipeline.silver_mes_batches import (
     dedupe_mes_batches,
     find_line_overlaps,
 )
+from src.pipeline.silver_post_use_tests import (
+    clean_post_use_tests,
+    dedupe_post_use_tests,
+)
 from src.pipeline.silver_test_signals import (
     clean_test_signals,
     dedupe_test_signals,
@@ -69,6 +73,9 @@ FILE_LEVEL_RULE_IDS = {
     "ASM-PARSE-TS",
     "MES-PARSE-NUM",
     "MES-PARSE-TS",
+    "PUT-EQ-UNKNOWN",
+    "PUT-PARSE-NUM",
+    "PUT-PARSE-TS",
     "SIG-TAG-UNKNOWN",
     "SIG-PARSE-TS",
     "SIG-PARSE-VAL",
@@ -613,6 +620,17 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             key_cols=["equipment_id", "signal", "timestamp_utc"],
             clean_fn=lambda df: clean_test_signals(df, tag_map),
             dedupe_fn=dedupe_test_signals,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="historian_post_use_tests",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/historian/post_use_tests/",
+            key_cols=["equipment_id", "test_end_utc"],
+            clean_fn=lambda df: clean_post_use_tests(df, cart_map),
+            dedupe_fn=dedupe_post_use_tests,
         )
     )
     return results
