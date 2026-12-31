@@ -709,7 +709,7 @@ Data moves through layers; each layer has one job:
 | **Landing** | daily drops arrive in S3 **exactly as the source systems sent them** (CSV, JSON, messy) | none | 3 |
 | **Bronze** | same data, converted to **Parquet**, plus **source columns** on every row (`source_file`, `drop_date`, `ingested_at`) | **none**, only the format changes | 3 |
 | **Silver** | cleaning: the `DATA_FINDINGS.md` rules (dedupe, cart names, quarantine) | yes | 4 |
-| **Gold** | one row per assembly, matched to its batch | joins | 5 |
+| **Gold** | business rules across tables: 4 tables (assemblies, batches, station-days, events) | rules and joins | 5 |
 
 **Milestone 3 builds:** (1) IAM pipeline role (I write the Terraform); (2) landing upload: each daily drop to
 `s3://<bucket>/landing/<date>/...` (copies how the plant's systems deliver files); (3) bronze job: landing →
@@ -724,3 +724,91 @@ Parquet in `bronze/` with source columns; (4) tests, run by CI on every PR.
 - **Incremental:** each run processes only **new** drops, not all 2 years again.
 - **Idempotent:** running the same drop twice gives the **same result**, no duplicate rows.
 
+### What does silver do, and why does it not join tables?
+Bronze is still messy (4 cart spellings, IST times, °F, duplicates, wrong lots). Silver cleans **each source
+table on its own**: one clean table per source table, all days combined (14 tables).
+
+Silver's promise:
+- Correct types, one name per thing, UTC times, one unit per measurement.
+- One row per real thing: no duplicates, latest version kept.
+- Bad rows go to quarantine with a reason; nothing is dropped silently.
+- Every row traces back to its bronze file; running again on the same bronze gives the same result.
+
+Why no joins in silver (joins are gold's job):
+- A late source does not block the others (MES late → historian silver still builds).
+- "Which batch does this assembly belong to" is a business rule; I can change it without re-cleaning.
+- One clean table is reused by many gold tables.
+- If gold is wrong, check silver first: easier to find the bug.
+
+### How does silver stay idempotent (history table, upsert, key, winner)?
+- **History table** (`silver/_processed_files`): which bronze files are done, with their fingerprint (ETag).
+  New file → process. Same name but different content → process again. Same → skip.
+  - Not S3 timestamps: they can miss a file written during a run and cannot say if the content changed.
+  - Write the history row only **after** silver succeeds. Written first + crash = data lost silently.
+- **Upsert, not append:** key already there → update the row; not there → insert. So the same content under a
+  new file name still gives no duplicates. History decides which files to read; upsert stops duplicates.
+- **Key:** the column(s) that identify one real thing (`batch_id`, or cart + start time). Build it from
+  **cleaned** values, so `FITC_B1` and `B1` are the same cart.
+- **Winner** when 2 rows share a key: source update time first, then version, then drop date.
+  Not drop date first: a late file would overwrite newer data (late IN_PROGRESS over COMPLETED).
+
+### How does silver protect the people reading it?
+- Write to a **new folder**, check, then switch `_current.json` in one small write (**atomic** = all or
+  nothing). A crash leaves users on the old, complete table.
+- **Gate checks:** unique keys, row counts add up, table did not shrink, quarantine rate OK. Fail → no switch.
+- **Bad row vs bad file:** bad row (empty assembly row, test batch) → quarantine the row, use the rest.
+  Bad file (unknown columns, every row fails) → hold the file, retry after the fix.
+- **Lock:** one run per table. Two runs both read the old table; the last writer erases the other's rows
+  (**lost update**, a race condition). Landing and bronze do not need it: each file has its own fixed path.
+
+### Why do MES, CMMS and QMS have a `_history` table? (D-017)
+- Their records change: IN_PROGRESS → COMPLETED, WAPPR → COMP, Open → Closed.
+- Upsert keeps only the latest, so an investigation "as of 3 Nov" would see the future.
+- So they keep a current table **and** `_history` with every version and when it arrived
+  (`available_from`). "As of T": take versions with `available_from <= T`, then the latest per key.
+
+### What did each silver table teach us? (issue → what we do)
+- **Assembly summary:** 2 header formats, 4 cart spellings, junk rows → map columns and carts, quarantine junk.
+- **MES:** each batch arrives twice → keep the latest; history table.
+- **Post-use tests:** 2 failures on completed batches → keep; pass/fail is decided in gold.
+- **QC:** every lot passed → "QC passed" cannot rule out a bad lot.
+- **ERP:** 43% lots blank, wrong lots reversed (262), no cart column → keep all rows; gold nets them.
+- **Autoclave:** AC-02 overheated in 20 cycles but said COMPLETE → never trust `cycle_result`.
+- **Cart alarms:** warning burst on B2 two weeks before its failure → the early sign detection must catch.
+- **CMMS:** IST, 2 date formats, old location names, HTML notes → UTC, map, strip HTML.
+- **QMS:** the first assessment was wrong every time → history keeps the first guess for "as of".
+- **Line and room:** one station problem each (Tyvek A, filler B needle 7, vacuum pump A); Line C in °F → °C.
+
+### What does gold do, and how did we decide its tables?
+Gold puts every **cross-table rule in one place** (batch matching, autoclave matching, ERP netting, limits),
+so detection and the agent use the answers directly.
+
+How to decide the tables:
+1. List who uses gold and what they ask.
+2. For each question, decide what one row is (the **grain**): assembly, batch, station-day, event.
+3. One gold table per grain, not per source.
+4. Smaller data becomes summary columns (`leak_stability_alarms_14d`, `batch_filter_lots`), not joined rows.
+
+Why not one big table: joining 2 lots onto each assembly doubles rows and every count (**fan-out**); hourly
+room data and assemblies do not fit one row; one row cannot hold both versions of a deviation.
+`gold_assemblies` **is** the big table, at one grain.
+
+### What are the 4 gold tables and their main rules? (D-018)
+- `gold_assemblies`: one row per assembly (main table). `gold_batches`: one row per batch (impact, lots).
+  `gold_station_daily`: one row per station, day and measure. `gold_events`: one timeline for the agent.
+- **Assembly → batch:** same line, by time (MES does not know the cart). Start inside → that batch; only end
+  inside → that batch; in the changeover gap → next batch. Checked against ERP: right for 1,373 / 1,373 batches.
+- **Assembly → autoclave:** cycle inside the assembly window, right autoclave. Unclear → "ambiguous" (10),
+  never a guess.
+- **Post-use → the last assembly** of that cart in the batch (the filter used for filling).
+- **Lots:** 261 − 262 per lot; above 0 = used; blank = unknown.
+- **Limits** from the config file; missing value → "unknown", never "in spec".
+- **Product at risk:** completed batch with a failed post-use test or a deviation.
+
+### How does gold stay safe, and how does "as of" work?
+- **Full rebuild** every run: the data is small, and the same silver always gives the same gold.
+- **Gates:** no duplicate keys; 1 gold row per silver assembly and per batch. Fail → nothing switched.
+- One lock and one run record per run.
+- **As of:** gold holds the latest values. Use `gold_events.available_from` and the silver `_history` tables.
+- One line for interviews: "Silver gives one clean, trusted table per source. Gold applies business rules
+  across sources at one grain per question, so counts never double and every rule lives in one place."
