@@ -37,6 +37,10 @@ from src.pipeline.silver_assembly_summary import (
     dedupe_assemblies,
     load_cart_alias_map,
 )
+from src.pipeline.silver_autoclave_cycles import (
+    clean_autoclave_cycles,
+    dedupe_autoclave_cycles,
+)
 from src.pipeline.silver_erp_movements import (
     check_unmatched_reversals,
     clean_erp_movements,
@@ -79,6 +83,10 @@ ROLLING_WINDOW_DAYS = 14  # WHY: smooths out tiny daily files (4-5 rows/day) ove
 # Rule categorization: "file" issues mean a systematic format/parse bug -> hold the file.
 # Anything else (empty assembly row, test batch, pending ID) is a normal "row" issue -> quarantine row only.
 FILE_LEVEL_RULE_IDS = {
+    "AC-NO-ID",
+    "AC-PARSE-TS",
+    "AC-PARSE-NUM",
+    "AC-LOAD-TEXT",
     "ASM-PARSE-NUM",
     "ASM-PARSE-TS",
     "ERP-NO-ID",
@@ -675,6 +683,17 @@ def build_all_silver(s3_client, bucket=BUCKET_NAME):
             clean_fn=clean_erp_movements,
             dedupe_fn=dedupe_erp_movements,
             extra_check_fn=check_unmatched_reversals,
+        )
+    )
+    results.append(
+        run_silver_table(
+            s3_client=s3_client,
+            bucket=bucket,
+            table_name="autoclave_cycles",
+            bronze_table_prefix=f"{BRONZE_PREFIX}/autoclave/cycles/",
+            key_cols=["cycle_id"],
+            clean_fn=clean_autoclave_cycles,
+            dedupe_fn=dedupe_autoclave_cycles,
         )
     )
     return results

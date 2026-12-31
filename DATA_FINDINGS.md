@@ -154,3 +154,26 @@ Notebook: none (checked with scripts, 31 Dec 2026)
 **The 2 important findings:**
 1. **The "used before received" mystery is solved.** All 60 of those postings (30 issues + 30 reversals) are wrong-lot postings that were reversed later. ERP sometimes posts a wrong lot, reverses it 1–2 days later, then posts the correct one. All 50 reversals follow that pattern. Once reversals are subtracted, no impossible lots remain.
 2. **ERP doesn't say which cart got which filter.** A batch has 2 filter rows (cart 1 and cart 2), but no cart column. So Gold can link a lot to a batch, but not to a specific assembly. And 43% of filter issues have a blank lot, so for many batches the lot is unknown — the agent must say **"lot unknown"**, never guess.
+
+---
+
+## autoclave/cycles.csv
+Notebook: none (checked with scripts, 31 Dec 2026)
+
+**One row:** one steam sterilisation cycle. Normally the 2 filter assemblies of a line together (`x2`);
+a replacement assembly alone (`x1`). Spec: 121–124 °C, hold ≥ 30 min (`spec_limits.yaml`, DOMAIN_NOTES).
+**Rows:** 1,403 cycles in 686 drops. `AC-01` 461 cycles (Line A only), `AC-02` 942 (Lines B and C).
+
+| # | Finding | Rows | Silver rule |
+|---|---|---|---|
+| 1 | One header format; no duplicates; `cycle_id` unique | 1,403 | key `cycle_id` |
+| 2 | Times ISO UTC with `Z`, all parse | 1,403 | parse as UTC |
+| 3 | Cycle length 3.6–4.4 h (median 3.9 h), matching DOMAIN_NOTES (3.5–4 h) | 1,403 | – |
+| 4 | Late rows: 231 arrive the next day | 231 | accept past dates |
+| 5 | `cycle_result` always `COMPLETE`, even for cycles out of spec (#7, #8) | 1,403 | keep, but never use it as pass/fail; Gold checks temperature and hold against the limits |
+| 6 | Hold time 30.0–49.6 min; none below 30 | 1,403 | convert to float |
+| 7 | **AC-02 overheating, 30 Mar – 2 Apr 2026: 22 cycles at 127.1–129.4 °C with hold 40.5–49.6 min (Lines B and C).** Same week as 7 of the 13 cancelled batches (MES #6). Pre-IT normal / PUPSIT high points to the autoclave (DOMAIN_NOTES) | 22 | keep; likely investigation scenario. Out-of-spec flag in Gold (limits in config) |
+| 8 | 6 cycles slightly below 121 °C (120.73–120.99): Nov 2024, Feb 2025, Mar 2025, Jan 2026, Mar 2026, Jun 2026 | 6 | keep; out-of-spec flag in Gold |
+| 9 | `load_description` blank in 290 cycles (21%), all months, both autoclaves (AC-01 112, AC-02 178) | 290 | line = missing; for AC-01 set line A (it only serves Line A); for AC-02 leave missing, Gold matches by time |
+| 10 | `load_description` values: "Line X filter assemblies x2" or "x1" (x1: A 4, B 7, C 12 = replacement assemblies) | 1,113 | parse into `line` and `assemblies_in_load` (2 or 1) |
+| 11 | `cycle_id` numbers: AC-01 00001–00461; AC-02 00462–01403, with Line B and Line C in separate number blocks | 1,403 | do not use the number to infer the line (not documented) |
