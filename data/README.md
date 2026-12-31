@@ -51,6 +51,34 @@ data/eval/                            ANSWER KEY - offline evaluation only
 A drop contains only what that system delivered that day. A file is missing from a drop when the system
 had nothing new.
 
+## Data map: 9 systems, 14 files
+
+| # | System | What it is | Files | One row is | Usual real product |
+|---|---|---|---|---|---|
+| 1 | Historian | Time series from the FIT carts | `assembly_summary`, `test_signals`, `post_use_tests`, `cart_alarms` | one filter assembly (Pre-IT, PUPSIT) · one sensor value · one post-use test · one cart alarm | AVEVA PI (analysed with Seeq) |
+| 2 | MES | Shop-floor batch execution | `batches` | one version of a batch (IN_PROGRESS, then COMPLETED or CANCELLED) | Werum PAS-X, Siemens Opcenter |
+| 3 | ERP | Materials, stock, lot traceability | `material_movements` | one posting of a material to a batch (261 issue, 262 reversal) | SAP |
+| 4 | QC | Incoming inspection of filter lots | `incoming_inspection` | one filter lot (supplier certificate + visual check + release) | LIMS, e.g. LabWare |
+| 5 | Autoclave | Steam sterilisation of the filter assemblies | `cycles` | one sterilisation cycle | autoclave control system |
+| 6 | CMMS | Maintenance work orders | `work_orders` | one version of a work order (WAPPR, then COMP) | IBM Maximo, SAP PM |
+| 7 | QMS | Deviations and investigations | `deviations` | one version of a deviation (Open, then Closed) | Veeva Vault QMS, TrackWise |
+| 8 | Line | Other stations on the fill line | `tyvek_removal_alarms`, `filling_checks`, `stoppering_checks` | one robot alarm · one fill weight check · one stoppering check | line PLC / SCADA |
+| 9 | Environment | Room conditions per line | `room_conditions` | one hourly reading per line | building management system |
+
+**How the systems link** (no system knows everything):
+
+| Link | How |
+|---|---|
+| Assembly → batch | by **line and time** (MES does not know the cart) |
+| Batch → filter lot | by `batch_id` in ERP (net of 261/262 reversals; ERP does not say which cart got which filter) |
+| Filter lot → QC certificate | by `vendor_lot` |
+| Assembly → autoclave cycle | by **line and time** (between Pre-IT and PUPSIT) |
+| Cart → maintenance | by `equipment_id` (CMMS `location` mapped via `reference/equipment_master.csv`) |
+| Cart names across systems | `reference/equipment_master.csv` (historian v1/v2 tags, CMMS locations) |
+
+**Files are sent only when something happened.** A file missing from a drop usually means nothing to
+send that day (no batch ended, no lot arrived, no alarm), not lost data. The manifest says which files to expect.
+
 ## How each system behaves
 
 | System | Behaviour you must handle |
