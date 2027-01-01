@@ -97,7 +97,11 @@ def acquire_gold_lock(s3_client, bucket, run_id):
 
 
 def release_gold_lock(s3_client, bucket):
-    s3_client.delete_object(Bucket=bucket, Key=GOLD_LOCK_KEY)
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=GOLD_LOCK_KEY)
+    except ClientError as err:
+        # Note: adi-pipeline role has no s3:DeleteObject; log clearly so an operator knows if delete is blocked
+        logger.warning("Could not delete lock %s (%s)", GOLD_LOCK_KEY, err.response["Error"]["Code"])
 
 
 # WHAT: Read the live Gold table via its pointer (for agents, notebooks and tests).
