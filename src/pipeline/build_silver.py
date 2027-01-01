@@ -25,7 +25,7 @@ import io
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor  # WHY: download/clean Bronze files in parallel (much faster)
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import boto3
@@ -105,6 +105,8 @@ PROCESSED_FILES_KEY = "silver/_processed_files/part.parquet"
 QUARANTINE_PREFIX = "silver/_quarantine"
 RUNS_PREFIX = "silver/_runs"
 LOCKS_PREFIX = "silver/_locks"  # WHY: prevents two Silver runs for the same table colliding at once
+# WHY 2 h: a Silver or Gold run takes minutes, so a lock older than 2 h belongs to a run that died
+LOCK_STALE_AFTER = timedelta(hours=2)
 LOG_FILE = Path("logs/silver.log")
 MAX_QUARANTINE_RATE = 0.05  # 5% threshold (SILVER_DESIGN.md §9 #11)
 MIN_ROWS_FOR_RATE_GATE = 50  # WHY: skip % rate check on tiny windows (<50 rows) where 1 row explodes %
@@ -351,10 +353,22 @@ def run_gate_checks(
     return failures
 
 
-# WHAT: Try to create an atomic lock file in S3 using IfNoneMatch="*" (create only if missing).
-# WHY: Prevents two simultaneous Silver runs for the same table from corrupting _current.json or _processed_files.
-def acquire_lock(s3_client, bucket, table_name, run_id):
-    lock_key = f"{LOCKS_PREFIX}/{table_name}.lock.json"
+# WHAT: How old an existing lock is (now - its started_at). None if it cannot be read.
+# WHY: A run that is killed halfway (laptop closed, process stopped) never reaches its finally block, so its
+#      lock stays forever and every later run would skip. Knowing the age lets a later run take over a lock
+#      that is clearly stale. If the age cannot be read, we treat the lock as valid (safe side: skip).
+def read_lock_age(s3_client, bucket, lock_key):
+    try:
+        obj = s3_client.get_object(Bucket=bucket, Key=lock_key)
+        lock_info = json.loads(obj["Body"].read().decode("utf-8"))
+        started_at = datetime.fromisoformat(lock_info["started_at"])
+    except (ClientError, ValueError, KeyError, TypeError):
+        return None
+    return datetime.now(timezone.utc) - started_at
+
+
+# WHAT: Create a lock file with IfNoneMatch="*" (create only if missing). Returns True if we got it.
+def _create_lock_file(s3_client, bucket, lock_key, run_id):
     body = json.dumps({"run_id": run_id, "started_at": datetime.now(timezone.utc).isoformat()}).encode("utf-8")
     try:
         s3_client.put_object(
@@ -364,21 +378,57 @@ def acquire_lock(s3_client, bucket, table_name, run_id):
             ContentType="application/json",
             IfNoneMatch="*",  # S3 rejects with PreconditionFailed if another run already holds the lock
         )
-        return lock_key
+        return True
     except ClientError as err:
         code = err.response["Error"]["Code"]
         if code in ("PreconditionFailed", "412"):
-            return None
+            return False
         raise
 
 
-# WHAT: Release the S3 lock file after a run finishes (always called in a finally block).
-def release_lock(s3_client, bucket, lock_key):
+# WHAT: Take a lock; if it is held but older than LOCK_STALE_AFTER, take it over. Returns True if we got it.
+# WHY: Prevents two runs at once (lost update), without letting one killed run block every later run forever.
+#      Take-over = delete the stale lock, then create-only-if-missing again, so if two runs try at the same
+#      moment only one wins. Logged as ERROR because a stale lock means an earlier run died.
+def take_lock(s3_client, bucket, lock_key, run_id):
+    if _create_lock_file(s3_client, bucket, lock_key, run_id):
+        return True
+
+    age = read_lock_age(s3_client, bucket, lock_key)
+    if age is None or age <= LOCK_STALE_AFTER:
+        return False
+
+    logger.error("STALE LOCK taken over: %s (age %s, limit %s); an earlier run died", lock_key, age, LOCK_STALE_AFTER)
+    s3_client.delete_object(Bucket=bucket, Key=lock_key)
+    return _create_lock_file(s3_client, bucket, lock_key, run_id)
+
+
+# WHAT: Release a lock file after a run finishes (always called in a finally block).
+# WHY: If the delete fails, the lock stays and blocks every run until it goes stale. ERROR so an alarm fires.
+def free_lock(s3_client, bucket, lock_key):
     try:
         s3_client.delete_object(Bucket=bucket, Key=lock_key)
     except ClientError as err:
-        # Note: adi-pipeline role has no s3:DeleteObject; log clearly so an operator knows if delete is blocked
-        logger.warning("Could not delete lock %s (%s)", lock_key, err.response["Error"]["Code"])
+        logger.error(
+            "LOCK NOT RELEASED: %s (%s). Later runs will skip until it is deleted or goes stale after %s",
+            lock_key,
+            err.response["Error"]["Code"],
+            LOCK_STALE_AFTER,
+        )
+
+
+# WHAT: Take the Silver lock for one table. Returns the lock key, or None if another live run holds it.
+# WHY: Prevents two simultaneous Silver runs for the same table from corrupting _current.json or _processed_files.
+def acquire_lock(s3_client, bucket, table_name, run_id):
+    lock_key = f"{LOCKS_PREFIX}/{table_name}.lock.json"
+    if take_lock(s3_client, bucket, lock_key, run_id):
+        return lock_key
+    return None
+
+
+# WHAT: Release the Silver lock file after a run finishes (always called in a finally block).
+def release_lock(s3_client, bucket, lock_key):
+    free_lock(s3_client, bucket, lock_key)
 
 
 # WHAT: Run Silver end-to-end for one table (locked, incremental, gated, atomic _current.json switch).

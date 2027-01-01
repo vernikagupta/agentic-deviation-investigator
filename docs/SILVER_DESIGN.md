@@ -262,7 +262,7 @@ the old table stays) · **stop run** (every table would fail the same way).
 | 14 | A table has not received new data for a long time | No new bronze file for that table for 3+ days | Log a warning; check the calendar first (no batches on some days, Christmas shutdowns, MES finding #11) |
 | 15 | Code bug or crash halfway | Exception | Old table stays (4.2); history not written, so the next run retries |
 | 16 | AccessDenied, bucket missing | AWS error code | **Stop run** + alert |
-| 17 | Two runs at once | Lock exists | Skip the second run, log it |
+| 17 | Two runs at once | Lock exists | Skip the second run, log it. A lock older than 2 h belongs to a run that died: take it over (delete, then create-only-if-missing) and log ERROR. A lock that cannot be deleted is logged as ERROR. The pipeline role may delete only `silver/_locks/*` and `gold/_locks/*` |
 
 **Why 5% in #11:** on normal days about 1% of assembly rows are junk (27 of 2,834). 5% is five times the
 normal rate: high enough not to fire on a normal day, low enough to catch a systematic problem (for

@@ -23,3 +23,5 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+# personal editor settings
+.vscode/

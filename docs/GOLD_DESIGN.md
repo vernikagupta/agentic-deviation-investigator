@@ -100,7 +100,7 @@ record look newly arrived. Fix before the agent uses "as of": use the landing ar
 | A join doubles rows | `gold_assemblies` rows ≠ Silver assemblies; `gold_batches` ≠ MES batches | gate fails → no switch |
 | Duplicate keys | gate per table | gate fails → no switch |
 | Crash halfway | – | pointers switch only after all 4 tables are written; users keep the last good Gold |
-| Two runs at once | lock `gold/_locks/gold.lock.json` (create-only-if-missing) | second run skipped and logged |
+| Two runs at once | lock `gold/_locks/gold.lock.json` (create-only-if-missing) | second run skipped and logged; a lock older than 2 h (a dead run) is taken over and logged as ERROR |
 | Assembly cannot be matched safely | method column | labelled `ambiguous` / `unmatched`, never guessed |
 
 ## 7. Re-runs

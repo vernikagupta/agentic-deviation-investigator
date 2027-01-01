@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 import pandas as pd
 from botocore.exceptions import ClientError
 
-from src.pipeline.build_silver import BUCKET_NAME, make_s3_client, read_silver_table
+from src.pipeline.build_silver import BUCKET_NAME, free_lock, make_s3_client, read_silver_table, take_lock
 from src.pipeline.gold_tables import build_all_gold, load_spec_limits
 
 GOLD_PREFIX = "gold"
@@ -84,24 +84,15 @@ def run_gold_gate_checks(table_name, df, silver):
     return failures
 
 
-# WHAT: Take the Gold lock with "create only if missing". Returns True if we got it.
+# WHAT: Take the Gold lock (create only if missing; take over a lock older than LOCK_STALE_AFTER).
+# WHY: Same rule as Silver (build_silver.take_lock): one run at a time, and a killed run cannot block forever.
 def acquire_gold_lock(s3_client, bucket, run_id):
-    body = json.dumps({"run_id": run_id, "started_at": datetime.now(timezone.utc).isoformat()}).encode("utf-8")
-    try:
-        s3_client.put_object(Bucket=bucket, Key=GOLD_LOCK_KEY, Body=body, IfNoneMatch="*")
-        return True
-    except ClientError as err:
-        if err.response["Error"]["Code"] in ("PreconditionFailed", "412"):
-            return False
-        raise
+    return take_lock(s3_client, bucket, GOLD_LOCK_KEY, run_id)
 
 
+# WHAT: Release the Gold lock (always called in a finally block). A failed delete is logged as ERROR.
 def release_gold_lock(s3_client, bucket):
-    try:
-        s3_client.delete_object(Bucket=bucket, Key=GOLD_LOCK_KEY)
-    except ClientError as err:
-        # Note: adi-pipeline role has no s3:DeleteObject; log clearly so an operator knows if delete is blocked
-        logger.warning("Could not delete lock %s (%s)", GOLD_LOCK_KEY, err.response["Error"]["Code"])
+    free_lock(s3_client, bucket, GOLD_LOCK_KEY)
 
 
 # WHAT: Read the live Gold table via its pointer (for agents, notebooks and tests).
