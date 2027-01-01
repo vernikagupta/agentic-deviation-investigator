@@ -5,12 +5,15 @@
 import hashlib
 import io
 import json
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from botocore.exceptions import ClientError
 
 from src.pipeline.build_silver import (
+    LOCK_STALE_AFTER,
     check_rolling_quarantine_rate,
+    release_lock,
     read_silver_table,
     run_silver_table,
 )
@@ -299,3 +302,63 @@ def test_lock_skips_concurrent_run_and_releases_after(caplog):
     )
     assert ok["status"] == "ok"
     assert lock_key not in s3.objects
+
+
+def _lock_body(age):
+    started = datetime.now(timezone.utc) - age
+    return json.dumps({"run_id": "old-run", "started_at": started.isoformat()}).encode("utf-8")
+
+
+def _seed_one_batch(s3):
+    s3.seed_parquet(
+        "bronze/mes/batches/drop_date=2025-11-01/part.parquet",
+        pd.DataFrame([_mes_row("B1", "COMPLETED", "2025-11-01T06:00:00Z", "2025-11-01", good="100")]),
+    )
+
+
+def _run_mes(s3):
+    return run_silver_table(
+        s3, "test-bucket", "mes_batches", "bronze/mes/batches/",
+        ["batch_id"], clean_mes_batches, dedupe_mes_batches,
+    )
+
+
+def test_fresh_lock_is_respected():
+    s3 = FakeSilverS3()
+    _seed_one_batch(s3)
+    lock_key = "silver/_locks/mes_batches.lock.json"
+    s3.put_object("test-bucket", lock_key, _lock_body(timedelta(minutes=10)))
+    assert _run_mes(s3)["status"] == "skipped_locked"
+    assert lock_key in s3.objects
+
+
+def test_stale_lock_is_taken_over_and_logged_as_error(caplog):
+    s3 = FakeSilverS3()
+    _seed_one_batch(s3)
+    lock_key = "silver/_locks/mes_batches.lock.json"
+    s3.put_object("test-bucket", lock_key, _lock_body(LOCK_STALE_AFTER + timedelta(minutes=1)))
+    with caplog.at_level("ERROR", logger="build_silver"):
+        result = _run_mes(s3)
+    assert result["status"] == "ok"
+    assert "STALE LOCK taken over" in caplog.text
+    assert lock_key not in s3.objects   # our own lock was released at the end
+
+
+def test_unreadable_lock_is_treated_as_valid():
+    # No started_at -> age unknown -> safe side: do not take it over
+    s3 = FakeSilverS3()
+    _seed_one_batch(s3)
+    s3.put_object("test-bucket", "silver/_locks/mes_batches.lock.json", b"not json")
+    assert _run_mes(s3)["status"] == "skipped_locked"
+
+
+def test_failed_lock_release_is_logged_as_error(caplog):
+    class NoDeleteS3(FakeSilverS3):
+        def delete_object(self, Bucket, Key):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "DeleteObject")
+
+    s3 = NoDeleteS3()
+    with caplog.at_level("ERROR", logger="build_silver"):
+        release_lock(s3, "test-bucket", "silver/_locks/mes_batches.lock.json")
+    assert "LOCK NOT RELEASED" in caplog.text
+    assert "AccessDenied" in caplog.text

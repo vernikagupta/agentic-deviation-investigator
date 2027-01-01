@@ -393,3 +393,15 @@ def test_full_local_dataset_gold_counts():
     assert (a["autoclave_match_method"] == "ambiguous").sum() == 10
     for name, key in build_gold.GOLD_KEYS.items():
         assert not gold[name].duplicated(subset=key).any()
+
+
+def test_run_gold_takes_over_a_stale_lock():
+    from datetime import datetime, timedelta, timezone
+
+    s3 = FakeS3()
+    _seed_silver(s3, make_silver())
+    old = datetime.now(timezone.utc) - timedelta(hours=3)
+    s3.objects[build_gold.GOLD_LOCK_KEY] = json.dumps({"run_id": "dead", "started_at": old.isoformat()}).encode()
+    summary = build_gold.run_gold(s3, bucket="test")
+    assert summary["switched"] is True
+    assert build_gold.GOLD_LOCK_KEY not in s3.objects

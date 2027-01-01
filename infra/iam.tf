@@ -29,11 +29,11 @@ resource "aws_iam_role" "pipeline" {
   assume_role_policy = data.aws_iam_policy_document.pipeline_trust.json # trust policy from above; .json = format AWS expects
 }
 
-# Permission rules: what the role may do, and on what (only our bucket, no delete)
-#   s3:ListBucket → list files
-#   s3:GetObject  → read files
-#   s3:PutObject  → write/upload files
-#   (No s3:DeleteObject → cannot delete!)
+# Permission rules: what the role may do, and on what (only our bucket; delete ONLY on lock files)
+#   s3:ListBucket   → list files
+#   s3:GetObject    → read files
+#   s3:PutObject    → write/upload files
+#   s3:DeleteObject → ONLY for silver/_locks/* and gold/_locks/* (never data!)
 data "aws_iam_policy_document" "pipeline_permissions" {
   statement {
     effect    = "Allow"
@@ -45,6 +45,17 @@ data "aws_iam_policy_document" "pipeline_permissions" {
     effect    = "Allow"
     actions   = ["s3:GetObject", "s3:PutObject"]               # read/write = actions on FILES
     resources = ["${aws_s3_bucket.investigator_bucket.arn}/*"] # /* = every file inside the bucket
+  }
+
+  # Narrow delete permission: lets Silver/Gold release their own run-lock files without
+  # granting delete on any Landing, Bronze, Silver, or Gold data files.
+  statement {
+    effect  = "Allow"
+    actions = ["s3:DeleteObject"]
+    resources = [
+      "${aws_s3_bucket.investigator_bucket.arn}/silver/_locks/*",
+      "${aws_s3_bucket.investigator_bucket.arn}/gold/_locks/*",
+    ]
   }
 }
 
